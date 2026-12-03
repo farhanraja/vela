@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { Vela } from '../src/index';
+import { DARK_THEME, Vela } from '../src/index';
 import { ACCENT, BEARISH, BULLISH } from '../src/core/palette';
 import type {
     IChartRenderer,
@@ -22,7 +22,9 @@ import type {
     ContextSelect,
 } from '../src/core/ports/ScriptingEngine';
 import type { MarketDataFeed, BarRange } from '../src/core/ports/MarketDataFeed';
+import type { StrategyState } from '../src/core/model/strategy';
 import { MultiProviderFeed } from '../src/data/MultiProviderFeed';
+import { BarStore } from '../src/data/BarStore';
 import type { DataProvider, ProviderInfo, ProviderCapabilities, SymbolDescriptor } from '../src/core/ports/DataProvider';
 import type { OHLCV } from '../src/core/model/ohlcv';
 import { registerNativeIndicator, unregisterNativeIndicator } from '../src/core/native-indicators/NativeIndicator';
@@ -33,6 +35,7 @@ import type { NativeIndicator, NativeIndicatorContext, NativeIndicatorDescriptor
 import type { Pane } from '../src/core/model/scene';
 import type { DrawingLine } from '../src/core/model/drawings';
 import type { IndicatorModel } from '../src/core/model/indicator';
+import type { CandleSeries } from '../src/core/model/series';
 import type { ScenePatch } from '../src/core/model/patch';
 import type { InputValue } from '../src/core/model/inputs';
 import type { VelaTheme, PriceStyle } from '../src/core/options';
@@ -228,26 +231,43 @@ class MockEngine implements ScriptingEngine {
         // `// inputs: A,B` declares that input set (default: one `Length`) — how a code update
         // that renames/adds/drops inputs is expressed to this engine.
         const keys = /\/\/ inputs:\s*([\w,]+)/.exec(source)?.[1]?.split(',') ?? ['Length'];
+        // `// default: N` declares every input's default (14 otherwise); `// runtime-broken`
+        // compiles but fails as it runs — synchronously inside execute, or `-async` a turn later.
+        const defval = Number(/\/\/ default:\s*(\d+)/.exec(source)?.[1] ?? 14);
+        const runtimeBroken = /\/\/ runtime-broken-async/.test(source) ? 'async' : /\/\/ runtime-broken/.test(source) ? 'sync' : null;
         return Promise.resolve({
             language: 'pine',
-            inputs: keys.map((key) => ({ key, title: key, type: 'int', defval: 14 })),
+            inputs: keys.map((key) => ({ key, title: key, type: 'int', defval })),
             meta: { title: 'Mock', overlay, ...(this.declareShortTitle ? { shorttitle: this.declareShortTitle } : {}) },
             reactsToViewport,
-            token: { instanceId, overlay },
+            token: { instanceId, overlay, runtimeBroken },
         });
     }
 
+    /** The `Length` input each emitted run computed with, per instance — proves single passes. */
+    runLengths: Record<string, number[]> = {};
+
     execute(req: ExecutionRequest, handlers: ExecutionHandlers): ExecutionSession {
-        const token = req.prepared.token as { instanceId: string; overlay: boolean };
+        const token = req.prepared.token as { instanceId: string; overlay: boolean; runtimeBroken?: 'sync' | 'async' | null };
         const id = token.instanceId;
         let inputs = req.inputs;
         let stopped = false;
         const emit = (): void => {
             if (stopped) return;
             this.runCount[id] = (this.runCount[id] ?? 0) + 1;
+            (this.runLengths[id] ??= []).push(Number(inputs?.Length ?? NaN));
             handlers.onModel(this.buildModel(req.prepared, req.getBars?.() ?? req.bars, inputs));
             handlers.onDone?.();
         };
+
+        if (token.runtimeBroken) {
+            const failNow = (): void => {
+                if (!stopped) handlers.onError?.(new Error('mock: runtime error'));
+            };
+            if (token.runtimeBroken === 'sync') failNow();
+            else queueMicrotask(failNow);
+            return { stop: () => { stopped = true; }, update: () => {}, setVisibleRange: () => {}, notifyBars: () => {} };
+        }
 
         // Live: don't emit until the test drives a tick via emitStream().
         if (req.mode === 'live') {
@@ -285,7 +305,9 @@ class MockEngine implements ScriptingEngine {
     /** Test helper: simulate a live stream emitting a fresh model (initial run or a live tick). */
     emitStream(instanceId: string): void {
         const s = this.liveSinks[instanceId];
-        if (s) s.handlers.onModel(this.buildModel(s.req.prepared, s.req.getBars?.() ?? s.req.bars, s.inputs));
+        if (!s) return;
+        (this.runLengths[instanceId] ??= []).push(Number(s.inputs?.Length ?? NaN));
+        s.handlers.onModel(this.buildModel(s.req.prepared, s.req.getBars?.() ?? s.req.bars, s.inputs));
     }
 
     private buildModel(prepared: PreparedScript, bars: OHLCV[], inputs?: Record<string, InputValue>): IndicatorModel {
@@ -412,6 +434,21 @@ describe('EngineOrchestrator', () => {
         expect(seen).toHaveLength(2);
     });
 
+    it('starts the candles on the theme’s colors, unless upColor and downColor are given', () => {
+        const display: Array<{ upColor?: string; downColor?: string }> = [];
+        class Capturing extends FakeRenderer {
+            constructor(opts: { upColor?: string; downColor?: string }) {
+                super();
+                display.push(opts);
+            }
+        }
+        const theme = { ...DARK_THEME, upColor: '#00aaff', downColor: '#ff00aa' };
+        new Vela({} as unknown as HTMLElement, { live: false, theme, renderer: Capturing as never }, { engines: [], dataFeed: new MockDataFeed() });
+        new Vela({} as unknown as HTMLElement, { live: false, theme, upColor: '#111111', renderer: Capturing as never }, { engines: [], dataFeed: new MockDataFeed() });
+        expect(display[0]).toMatchObject({ upColor: '#00aaff', downColor: '#ff00aa' });
+        expect(display[1]).toMatchObject({ upColor: '#111111', downColor: '#ff00aa' });
+    });
+
     it('the in-chart legend ✕ removes the indicator (renderer teardown + stream stop + event)', async () => {
         const renderer = new FakeRenderer();
         const engine = new MockEngine();
@@ -430,6 +467,24 @@ describe('EngineOrchestrator', () => {
         expect(renderer.removed).toContain(ind.id); // renderer tore down its visuals + pane
         expect(engine.streamStops[ind.id]).toBe(1); // the engine stream was stopped
         expect(removedEvents).toEqual([ind.id]); // the public event fired (so a host UI can sync)
+    });
+
+    it('offline data with live: true shows the given bars unchanged — no invented ticks or candles', async () => {
+        vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+        try {
+            const data = makeBars(50);
+            const snapshot = structuredClone(data);
+            const chart = new Vela({} as unknown as HTMLElement, { data, timeframe: '60', live: true, volume: false }, { renderer: new FakeRenderer(), engines: [] });
+            await chart.ready();
+            const ticks: OHLCV[] = [];
+            chart.on('bar', (bar) => ticks.push(bar));
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(ticks).toEqual([]);
+            expect(data).toEqual(snapshot);
+            chart.destroy();
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it('hide suspends an indicator (drops visuals, keeps the record); show re-runs + re-mounts it', async () => {
@@ -538,9 +593,40 @@ describe('EngineOrchestrator', () => {
             // The handle tells which native type it is (scripts carry `source` instead).
             expect(h1.nativeType).toBe('test-native');
             expect(h1.source).toBeUndefined();
+            expect(h1.language).toBeUndefined(); // no engine runs a native
         } finally {
             unregisterNativeIndicator('test-native');
         }
+    });
+
+    it('a script handle names its engine language: the chart default, else the language option, kept by updateCode', async () => {
+        const renderer = new FakeRenderer();
+        const other = new MockEngine();
+        const chart = new Vela({} as unknown as HTMLElement, { live: false, volume: false }, { renderer, engines: [new MockEngine()], dataFeed: new MockDataFeed() });
+        chart.registerEngine('other', other);
+
+        const byDefault = chart.addIndicator('//@version=5\nindicator("A", overlay=true)\nplot(close)');
+        const explicit = chart.addIndicator('//@version=5\nindicator("B", overlay=true)\nplot(close)', { language: 'other' });
+        // Synchronous: a host gate reads it before the script is even prepared.
+        expect(byDefault.language).toBe('pine');
+        expect(explicit.language).toBe('other');
+
+        await chart.ready();
+        await flush();
+        expect(other.runCount[explicit.id]).toBeGreaterThan(0); // the named engine is the one that runs it
+        expect(other.runCount[byDefault.id]).toBeUndefined();
+
+        const result = await explicit.updateCode('//@version=5\nindicator("B2", overlay=true)\nplot(close)');
+        expect(result.ok).toBe(true);
+        expect(explicit.source).toContain('B2');
+        expect(explicit.language).toBe('other');
+    });
+
+    it("a script without a language option takes the chart's defaultLanguage", () => {
+        const chart = new Vela({} as unknown as HTMLElement, { live: false, volume: false, defaultLanguage: 'other' }, { renderer: new FakeRenderer(), engines: [new MockEngine()], dataFeed: new MockDataFeed() });
+        chart.registerEngine('other', new MockEngine());
+        expect(chart.addIndicator('//@version=5\nindicator("A", overlay=true)\nplot(close)').language).toBe('other');
+        chart.destroy();
     });
 
     it('addNativeIndicator: a multiInstance type creates a fresh instance per add, each mounted and removable on its own', async () => {
@@ -580,6 +666,38 @@ describe('EngineOrchestrator', () => {
             expect(chart.indicators().map((h) => h.id)).toEqual([h2.id]);
         } finally {
             unregisterNativeIndicator('test-multi');
+        }
+    });
+
+    it('a removed native keeps its own teardown push, but its context goes dead after stop', async () => {
+        class LateNative implements NativeIndicator {
+            ctx: NativeIndicatorContext | null = null;
+            start(ctx: NativeIndicatorContext): void { this.ctx = ctx; ctx.emit({}); ctx.pushData('live'); }
+            onBars(): void {}
+            onViewport(): void {}
+            setInputs(): void {}
+            suspend(): void {}
+            resume(): void {}
+            stop(): void { this.ctx!.pushData(null); }
+        }
+        let inst: LateNative | null = null;
+        registerNativeIndicator({ ...testNativeDescriptor, type: 'late-native', title: 'Late', create: () => (inst = new LateNative()) });
+        try {
+            const renderer = new FakeRenderer();
+            const chart = new Vela({} as unknown as HTMLElement, { live: false, volume: false }, { renderer, engines: [], dataFeed: new MockDataFeed() });
+            const h = chart.addNativeIndicator('late-native');
+            await chart.ready();
+            await flush();
+            expect(renderer.nativePushes).toContainEqual(['late-native', 'live']);
+
+            h.remove();
+            expect(renderer.nativePushes[renderer.nativePushes.length - 1]).toEqual(['late-native', null]); // stop() still clears its layer
+            const pushes = renderer.nativePushes.length;
+            inst!.ctx!.pushData('late'); // work it left in flight resolves after the removal
+            expect(renderer.nativePushes.length).toBe(pushes);
+            chart.destroy();
+        } finally {
+            unregisterNativeIndicator('late-native');
         }
     });
 
@@ -869,6 +987,167 @@ describe('EngineOrchestrator', () => {
         }
     });
 
+    /** A provider over a fixed 50-bar series: `getBars` serves the newest `limit` bars, and
+     *  `fail(range, call)` decides which requests throw (a transient 5xx / network error). */
+    function flakyProvider(fail: (range: BarRange, call: number) => boolean): { feed: MultiProviderFeed; limits: (number | undefined)[] } {
+        const series = makeBars(50);
+        const limits: (number | undefined)[] = [];
+        const provider: DataProvider = {
+            getBars(_ticker, _tf, range) {
+                limits.push(range.limit);
+                if (fail(range, limits.length)) return Promise.reject(new Error('503 Service Unavailable'));
+                return Promise.resolve(series.slice(-(range.limit ?? series.length)));
+            },
+            listSymbols: () => Promise.resolve([{ ticker: 'BTCUSDT' }]),
+        };
+        const feed = new MultiProviderFeed(new BarStore());
+        void feed.registerProvider('lux', provider);
+        return { feed, limits };
+    }
+
+    it('a failed first history load is fetched again once the live poll delivers a bar', async () => {
+        vi.useFakeTimers();
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            const { feed, limits } = flakyProvider((_range, call) => call === 1); // only the first request fails
+            const renderer = new FakeRenderer();
+            const chart = new Vela({} as unknown as HTMLElement, { symbol: 'LUX:BTCUSDT', bars: 50, live: true, volume: false }, { renderer, engines: [], dataFeed: feed });
+            await chart.ready();
+            expect(renderer.bars).toHaveLength(0); // the failed load reads as empty
+
+            await vi.advanceTimersByTimeAsync(3_000); // the first live poll succeeds
+            expect(limits).toEqual([50, 2, 50]); // load (failed), poll, history re-requested
+            expect(renderer.bars).toHaveLength(50); // the full history, not the poll's two bars
+            expect(renderer.setBarsCalls[renderer.setBarsCalls.length - 1]).toEqual({ n: 50, preserveView: false });
+
+            await vi.advanceTimersByTimeAsync(3_000); // recovered: later polls stay polls
+            expect(limits).toEqual([50, 2, 50, 2]);
+            chart.destroy();
+        } finally {
+            warn.mockRestore();
+            vi.useRealTimers();
+        }
+    });
+
+    it('a history that keeps failing is re-requested with backoff while live bars still apply', async () => {
+        vi.useFakeTimers();
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            const { feed, limits } = flakyProvider((range) => range.limit !== 2); // only the poll succeeds
+            const renderer = new FakeRenderer();
+            const chart = new Vela({} as unknown as HTMLElement, { symbol: 'LUX:BTCUSDT', bars: 50, live: true, volume: false }, { renderer, engines: [], dataFeed: feed });
+            await chart.ready();
+
+            await vi.advanceTimersByTimeAsync(3_000);
+            expect(limits.filter((l) => l === 50)).toHaveLength(2); // the load + one retry
+            expect(renderer.updatedBars.length).toBeGreaterThan(0); // the live bars still reach the chart
+
+            await vi.advanceTimersByTimeAsync(3_000); // inside the backoff window: no retry
+            expect(limits.filter((l) => l === 50)).toHaveLength(2);
+
+            await vi.advanceTimersByTimeAsync(60_000); // retries continue, spaced further apart
+            const retries = limits.filter((l) => l === 50).length - 1;
+            expect(retries).toBeGreaterThan(1);
+            expect(retries).toBeLessThan(limits.filter((l) => l === 2).length);
+            chart.destroy();
+        } finally {
+            warn.mockRestore();
+            vi.useRealTimers();
+        }
+    });
+
+    it('a source that streams bars and serves no history is asked eight more times, then left alone', async () => {
+        vi.useFakeTimers();
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            const { feed, limits } = flakyProvider((range) => range.limit !== 2); // the history never comes; live bars do
+            const renderer = new FakeRenderer();
+            const chart = new Vela({} as unknown as HTMLElement, { symbol: 'LUX:BTCUSDT', bars: 50, live: true, volume: false }, { renderer, engines: [], dataFeed: feed });
+            await chart.ready();
+            const historyAsks = (): number => limits.filter((l) => l === 50).length - 1; // past the load itself
+
+            await vi.advanceTimersByTimeAsync(6 * 60_000); // the attempts span about five minutes
+            expect(historyAsks()).toBe(8);
+
+            const polls = limits.filter((l) => l === 2).length;
+            await vi.advanceTimersByTimeAsync(60 * 60_000); // an hour on: not once a minute forever
+            expect(historyAsks()).toBe(8);
+            expect(limits.filter((l) => l === 2).length).toBeGreaterThan(polls); // the live poll goes on
+            chart.destroy();
+        } finally {
+            warn.mockRestore();
+            vi.useRealTimers();
+        }
+    });
+
+    it('a history that arrives after an empty load is reported to the host as a load', async () => {
+        vi.useFakeTimers();
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            const { feed } = flakyProvider((_range, call) => call === 1); // only the first request fails
+            const renderer = new FakeRenderer();
+            const chart = new Vela({} as unknown as HTMLElement, { symbol: 'LUX:BTCUSDT', bars: 50, live: true, volume: false }, { renderer, engines: [], dataFeed: feed });
+            const told: string[] = [];
+            chart.on('load:start', () => told.push('load:start'));
+            chart.on('load:end', (e) => told.push(`load:end ${e.bars}`));
+            chart.on('history:complete', (e) => told.push(`history:complete ${e.reason} ${e.barsLoaded}`));
+            await chart.ready();
+            // What the failed load said: no bars, and a complete history of none.
+            expect(told).toEqual(['history:complete depth 0', 'load:end 0']);
+
+            told.length = 0;
+            await vi.advanceTimersByTimeAsync(3_000); // the live poll delivers a bar; the history is fetched again
+            expect(renderer.bars).toHaveLength(50);
+            expect(told).toEqual(['load:start', 'load:end 50', 'history:complete depth 50']);
+
+            told.length = 0;
+            await vi.advanceTimersByTimeAsync(60_000); // once only
+            expect(told).toEqual([]);
+            chart.destroy();
+        } finally {
+            warn.mockRestore();
+            vi.useRealTimers();
+        }
+    });
+
+    it('a streamed first load that failed gets the volume indicator with its history, like a load that worked', async () => {
+        vi.useFakeTimers();
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            // A provider that streams its history (`getBarsProgressive`); `failFirst` makes its first answer a 503.
+            const run = async (failFirst: boolean): Promise<{ bars: number; natives: string[] }> => {
+                const series = makeBars(50);
+                let streamed = 0;
+                const provider: DataProvider = {
+                    getBars: (_ticker, _tf, range) => Promise.resolve(series.slice(-(range.limit ?? series.length))),
+                    getBarsProgressive: (_ticker, _tf, range) => {
+                        streamed += 1;
+                        if (failFirst && streamed === 1) return Promise.reject(new Error('503 Service Unavailable'));
+                        return Promise.resolve(series.slice(-(range.limit ?? series.length)));
+                    },
+                    listSymbols: () => Promise.resolve([{ ticker: 'BTCUSDT' }]),
+                };
+                const feed = new MultiProviderFeed(new BarStore());
+                void feed.registerProvider('lux', provider);
+                const renderer = new FakeRenderer();
+                const chart = new Vela({} as unknown as HTMLElement, { symbol: 'LUX:BTCUSDT', bars: 50, live: true }, { renderer, engines: [], dataFeed: feed });
+                await chart.ready();
+                await vi.advanceTimersByTimeAsync(3_000); // the live poll delivers a bar
+                const natives = chart.inspect().indicators.map((s) => s.title);
+                const bars = renderer.bars.length;
+                chart.destroy();
+                return { bars, natives };
+            };
+            const worked = await run(false);
+            const failed = await run(true);
+            expect(worked.natives).toEqual(['Volume']);
+            expect(failed).toEqual(worked); // the same candles and the same volume indicator, once
+        } finally {
+            warn.mockRestore();
+            vi.useRealTimers();
+        }
+    });
+
     it('native indicator lifecycle: live tick + settings recompute; hide suspends, show resumes + re-mounts; remove stops it', async () => {
         registerNativeIndicator(testNativeDescriptor);
         try {
@@ -1061,6 +1340,53 @@ describe('EngineOrchestrator', () => {
         await chart.ready();
         await chart.historyComplete();
         expect(renderer.setBarsCalls).toEqual([{ n: 15, preserveView: false }]);
+    });
+
+    it('a progressive first load that comes back short is not the start of history when older candles exist', async () => {
+        // The source answers a few candles short of the depth asked for while older history
+        // exists (a server can do this on some markets): the chart asks for the older
+        // candles, reaches the requested depth, and reports depth, not genesis.
+        const all = makeBars(300);
+        const ranges: BarRange[] = [];
+        const feed: MarketDataFeed = {
+            load: () => Promise.resolve([]),
+            subscribe: () => () => {},
+            loadProgressive: () => Promise.resolve(all.slice(-95)),
+            loadRange: (_cfg, range) => {
+                ranges.push(range);
+                const older = all.filter((b) => b.time <= (range.to ?? Infinity));
+                return Promise.resolve(range.limit != null ? older.slice(-range.limit) : older);
+            },
+        };
+        const renderer = new FakeRenderer();
+        const chart = new Vela({} as unknown as HTMLElement, { bars: 100 }, { renderer, engines: [new MockEngine()], dataFeed: feed });
+        const completes: { reason: string; barsLoaded: number }[] = [];
+        chart.on('history:complete', (e) => completes.push(e));
+        await chart.ready();
+        await chart.historyComplete();
+
+        expect(ranges).toHaveLength(1);
+        expect(renderer.bars.length).toBe(100);
+        expect(completes).toEqual([{ reason: 'depth', oldestTime: renderer.bars[0]!.time, barsLoaded: 100 }]);
+    });
+
+    it('a progressive first load that comes back short is the start of history when nothing older exists', async () => {
+        const all = makeBars(95);
+        const feed: MarketDataFeed = {
+            load: () => Promise.resolve([]),
+            subscribe: () => () => {},
+            loadProgressive: () => Promise.resolve(all),
+            loadRange: (_cfg, range) => Promise.resolve(all.filter((b) => b.time <= (range.to ?? Infinity)).slice(-(range.limit ?? 500))),
+        };
+        const renderer = new FakeRenderer();
+        const chart = new Vela({} as unknown as HTMLElement, { bars: 100 }, { renderer, engines: [new MockEngine()], dataFeed: feed });
+        const completes: { reason: string; barsLoaded: number }[] = [];
+        chart.on('history:complete', (e) => completes.push(e));
+        await chart.ready();
+        await chart.historyComplete();
+
+        expect(renderer.bars.length).toBe(95);
+        expect(completes).toEqual([{ reason: 'genesis', oldestTime: renderer.bars[0]!.time, barsLoaded: 95 }]);
     });
 
     it('switching markets ABORTS the in-flight progressive stream — the source stops polling', async () => {
@@ -1350,6 +1676,62 @@ describe('EngineOrchestrator', () => {
     });
 });
 
+describe('EngineOrchestrator — per-bar candle colors in live value patches', () => {
+    /** Adds a candle series over the request's bars to every model the mock emits; `palette` colors it per bar, `null` leaves it uncolored. */
+    class CandleColorEngine extends MockEngine {
+        palette: [string, string] | null = ['#0000ff', '#ff8800'];
+        override execute(req: ExecutionRequest, handlers: ExecutionHandlers): ExecutionSession {
+            const withCandles = (m: IndicatorModel): IndicatorModel => {
+                const bars = req.getBars?.() ?? req.bars;
+                const candles: CandleSeries = { id: `${m.id}:candle:trend#0`, title: 'Trend', paneId: 'unrouted', kind: 'candle', bars };
+                const palette = this.palette;
+                if (palette) candles.barColors = bars.map((_, i) => ({ color: palette[i % 2] }));
+                return { ...m, series: [...m.series, candles] };
+            };
+            return super.execute(req, { ...handlers, onModel: (m) => handlers.onModel(withCandles(m)) });
+        }
+    }
+
+    /** Mounts on the first emit, then returns the `bars` delta of the value patch a same-session tick sends. */
+    async function tickDelta(engine: CandleColorEngine, beforeTick: () => void = () => {}) {
+        const renderer = new FakeRenderer();
+        const chart = new Vela({} as unknown as HTMLElement, { live: true }, { renderer, engines: [engine], dataFeed: new MockDataFeed() });
+        const ind = chart.addIndicator('//@version=5\nindicator("Trend", overlay=true)\nplotcandle(open, high, low, close)');
+        await chart.ready();
+        await flush();
+
+        engine.emitStream(ind.id); // first model → mount
+        await flush();
+        beforeTick();
+        engine.emitStream(ind.id); // same-session tick → value patch
+        await flush();
+
+        const patch = renderer.updatedPatches.filter((p) => p.kind === 'value' && p.indicatorId === ind.id).pop();
+        const delta = patch?.kind === 'value' ? patch.series.find((d) => d.kind === 'bars') : undefined;
+        return delta?.kind === 'bars' ? delta : undefined;
+    }
+
+    it('a tick carries the colors its run set, together with the bars', async () => {
+        const engine = new CandleColorEngine();
+        const delta = await tickDelta(engine, () => {
+            engine.palette = ['#00ff00', '#ff0000']; // the run after mount recolors every bar
+        });
+
+        expect(delta?.bars.length).toBeGreaterThan(0);
+        expect(delta?.barColors).toEqual(delta?.bars.map((_, i) => ({ color: i % 2 === 0 ? '#00ff00' : '#ff0000' })));
+    });
+
+    it('a tick whose run emits no colors states an empty set, so the renderer clears the old one', async () => {
+        const engine = new CandleColorEngine();
+        const delta = await tickDelta(engine, () => {
+            engine.palette = null;
+        });
+
+        expect(delta?.bars.length).toBeGreaterThan(0);
+        expect(delta?.barColors).toEqual([]);
+    });
+});
+
 /**
  * A MockEngine whose static execution does NOT emit until the test releases it —
  * models the window while a heavy script is still computing.
@@ -1569,6 +1951,93 @@ function realOverlayModel(id: string, overlay: boolean, title = 'My Overlay'): I
         fills: [], backgrounds: [], priceLines: [], inputs: [], inputValues: {},
     };
 }
+
+/** Holds every prepare until released: a server-side engine whose prepare is a network round trip. */
+class SlowPrepareEngine extends MockEngine {
+    private held: Array<() => void> = [];
+    executed: string[] = [];
+    override prepare(source: string, instanceId: string): Promise<PreparedScript> {
+        return new Promise((resolve, reject) => {
+            this.held.push(() => { super.prepare(source, instanceId).then(resolve, reject); });
+        });
+    }
+    override execute(req: ExecutionRequest, handlers: ExecutionHandlers): ExecutionSession {
+        this.executed.push((req.prepared.token as { instanceId: string }).instanceId);
+        return super.execute(req, handlers);
+    }
+    /** Let every held prepare answer. */
+    release(): void {
+        const run = this.held;
+        this.held = [];
+        for (const answer of run) answer();
+    }
+}
+
+describe('EngineOrchestrator — an indicator removed while its script is being prepared', () => {
+    it('leaves nothing behind: no loading row, no pane, no run', async () => {
+        const renderer = new FakeRenderer();
+        const engine = new SlowPrepareEngine();
+        const chart = new Vela({} as unknown as HTMLElement, { live: false, volume: false }, { renderer, engines: [engine], dataFeed: new MockDataFeed() });
+
+        const ind = chart.addIndicator('//@version=5\nindicator("Server toolkit")\nplot(close)');
+        await chart.ready();
+        await flush();
+        expect(renderer.mountedModels).toHaveLength(0); // still preparing
+
+        ind.remove();
+        engine.release();
+        await flush();
+
+        expect(renderer.mountedModels.filter((m) => m.id === ind.id)).toHaveLength(0);
+        expect(renderer.statuses.filter((s) => s.id === ind.id)).toHaveLength(0);
+        expect(renderer.panes.filter((p) => p.id !== 'price')).toHaveLength(0);
+        expect(engine.executed).not.toContain(ind.id);
+        expect(chart.indicators()).toHaveLength(0);
+    });
+
+    it('lets the copy added in its place load as the only one', async () => {
+        const renderer = new FakeRenderer();
+        const engine = new SlowPrepareEngine();
+        const chart = new Vela({} as unknown as HTMLElement, { live: false, volume: false }, { renderer, engines: [engine], dataFeed: new MockDataFeed() });
+        const source = '//@version=5\nindicator("Server toolkit")\nplot(close)';
+
+        // A saved workspace applied twice before its script answered: the first copy comes
+        // off the chart and the same script goes back on.
+        const first = chart.addIndicator(source);
+        await chart.ready();
+        await flush();
+        first.remove();
+        const second = chart.addIndicator(source);
+        await flush();
+        engine.release();
+        await flush();
+
+        const rows = new Set(renderer.mountedModels.map((m) => m.id));
+        expect([...rows]).toEqual([second.id]);
+        expect(engine.executed).toEqual([second.id]);
+        expect(chart.indicators().map((h) => h.id)).toEqual([second.id]);
+    });
+
+    it('reports no error for a removed indicator whose prepare then fails', async () => {
+        const renderer = new FakeRenderer();
+        const engine = new SlowPrepareEngine();
+        const chart = new Vela({} as unknown as HTMLElement, { live: false, volume: false }, { renderer, engines: [engine], dataFeed: new MockDataFeed() });
+        const errors: string[] = [];
+        chart.on('indicator:error', (e) => errors.push(e.id));
+        const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+        const ind = chart.addIndicator('//@version=5\nindicator("Server toolkit")\nplot(close) // broken');
+        await chart.ready();
+        await flush();
+        ind.remove();
+        engine.release();
+        await flush();
+
+        expect(errors).toHaveLength(0);
+        expect(consoleError).not.toHaveBeenCalled();
+        consoleError.mockRestore();
+    });
+});
 
 describe('EngineOrchestrator — a no-output first model never finalizes routing', () => {
     it('keeps the prepared pane + loading state when the first run produced no output on a bar-less chart; the later real model lands normally', async () => {
@@ -1913,6 +2382,96 @@ describe('EngineOrchestrator — built-in volume native indicators', () => {
     });
 });
 
+describe('EngineOrchestrator — the volume auto-add follows the symbol facts', () => {
+    /**
+     * One provider: `MACRO` is stated to carry no volume, `BTCUSDT` states nothing about it.
+     * By default the bars wait a macrotask, so the facts are known when the first candles
+     * paint; `holdFacts` keeps the facts in flight until released, so the candles win.
+     */
+    function factsFeed(opts: { holdFacts?: boolean } = {}): { feed: MultiProviderFeed; releaseFacts: () => void; factCalls: () => number } {
+        let release: () => void = () => {};
+        const gate = opts.holdFacts ? new Promise<void>((r) => (release = r)) : Promise.resolve();
+        let factCalls = 0;
+        const provider: DataProvider = {
+            getBars: async () => {
+                if (!opts.holdFacts) await new Promise((r) => setTimeout(r, 0));
+                return makeBars(50);
+            },
+            listSymbols: () => Promise.resolve([{ ticker: 'MACRO' }, { ticker: 'BTCUSDT' }]),
+            getSymbolInfo: async (ticker) => {
+                factCalls += 1;
+                await gate;
+                return ticker === 'MACRO' ? { ticker, volume: false, timeframes: { finest: '1M', default: '1M' } } : { ticker };
+            },
+        };
+        const feed = new MultiProviderFeed(new BarStore());
+        void feed.registerProvider('lux', provider);
+        return { feed, releaseFacts: () => release(), factCalls: () => factCalls };
+    }
+
+    async function chartOn(symbol: string, feed: MultiProviderFeed): Promise<{ chart: Vela; renderer: FakeRenderer }> {
+        const renderer = new FakeRenderer();
+        const chart = new Vela({} as unknown as HTMLElement, { symbol, live: false }, { renderer, engines: [], dataFeed: feed });
+        await chart.ready();
+        await flush();
+        return { chart, renderer };
+    }
+
+    const hasVolume = (chart: Vela): boolean => chart.presentNativeIndicators().includes('volume');
+
+    it('adds no volume indicator for a symbol whose source has no volume; adding one by hand still works', async () => {
+        const { feed } = factsFeed();
+        const { chart, renderer } = await chartOn('LUX:MACRO', feed);
+        expect(renderer.setBarsCalls.some((c) => c.n > 0)).toBe(true);
+        expect(hasVolume(chart)).toBe(false);
+        expect(renderer.volumePushes).toHaveLength(0);
+        expect(chart.pendingNativeIndicators()).toEqual([]);
+
+        chart.addNativeIndicator('volume');
+        await flush();
+        expect(hasVolume(chart)).toBe(true);
+        chart.destroy();
+    });
+
+    it('still adds it for a symbol whose facts say nothing about volume', async () => {
+        const { feed } = factsFeed();
+        const { chart } = await chartOn('LUX:BTCUSDT', feed);
+        expect(hasVolume(chart)).toBe(true);
+        chart.destroy();
+    });
+
+    it('facts that land after the first candles decide the add without holding the paint', async () => {
+        for (const [symbol, expected] of [['LUX:BTCUSDT', true], ['LUX:MACRO', false]] as const) {
+            const { feed, releaseFacts, factCalls } = factsFeed({ holdFacts: true });
+            const { chart, renderer } = await chartOn(symbol, feed);
+            // The candles are painted while the facts are still in flight; the add is owed.
+            expect(renderer.setBarsCalls.some((c) => c.n > 0)).toBe(true);
+            expect(hasVolume(chart)).toBe(false);
+            expect(chart.pendingNativeIndicators()).toEqual(['volume']);
+
+            releaseFacts();
+            await flush();
+            expect(hasVolume(chart)).toBe(expected);
+            expect(chart.pendingNativeIndicators()).toEqual([]);
+            expect(factCalls()).toBe(1); // the add rode the load's own request
+            chart.destroy();
+        }
+    });
+
+    it('a switch to another symbol while the facts are in flight drops the add', async () => {
+        const { feed, releaseFacts } = factsFeed({ holdFacts: true });
+        const { chart } = await chartOn('LUX:BTCUSDT', feed);
+        expect(chart.pendingNativeIndicators()).toEqual(['volume']);
+
+        void chart.setMarket({ symbol: 'LUX:MACRO' });
+        expect(chart.pendingNativeIndicators()).toEqual([]); // the owed add belonged to the first market
+        releaseFacts();
+        await flush();
+        expect(hasVolume(chart)).toBe(false);
+        chart.destroy();
+    });
+});
+
 describe('EngineOrchestrator — chart-type SDK (registerChartType)', () => {
     afterEach(() => unregisterChartType('doubled'));
 
@@ -1989,6 +2548,41 @@ describe('EngineOrchestrator — chart-type SDK (registerChartType)', () => {
         expect(calls[calls.length - 1]).toBe('stop'); // destroy releases the engine
     });
 
+    it('a suspended engine pushes nothing until it resumes; a stopped engine stays silent', async () => {
+        let host: SeriesDataEngineHost | null = null;
+        registerChartType({
+            id: 'doubled',
+            dataEngine: () => ({
+                start(h) { host = h; },
+                suspend() {},
+                resume() { host!.pushData(['resumed']); },
+                stop() {},
+            }),
+        });
+        const renderer = new FakeRenderer();
+        const chart = new Vela({} as unknown as HTMLElement, { live: false, volume: false }, { renderer, engines: [], dataFeed: new MockDataFeed() });
+        await chart.ready();
+        await flush();
+        renderer.firePriceStyle('doubled');
+        await flush();
+        renderer.firePriceStyle('candles');
+        await flush();
+
+        renderer.nativePushes.length = 0;
+        host!.pushData(['late']); // a fetch resolving after the style was left
+        host!.pushPending([[1, 2]]);
+        expect(renderer.nativePushes).toEqual([]);
+
+        renderer.firePriceStyle('doubled');
+        await flush();
+        expect(renderer.nativePushes).toEqual([['doubled', ['resumed']]]); // the resume re-push lands
+
+        chart.destroy();
+        renderer.nativePushes.length = 0;
+        host!.pushData(['after-destroy']);
+        expect(renderer.nativePushes).toEqual([]);
+    });
+
     it('a chart CONSTRUCTED in an engine style starts the engine once ready', async () => {
         const calls: string[] = [];
         registerChartType({ id: 'doubled', dataEngine: () => ({ start: () => { calls.push('start'); }, suspend() {}, resume() {}, stop() {} }) });
@@ -2037,7 +2631,9 @@ describe('Vela.runIndicator — execute-and-inject with structured failure', () 
     });
 });
 
-const STRATEGY_STATE = {
+// The optional risk and benchmark figures ride along: every path below hands the host the
+// engine's state as it is.
+const STRATEGY_STATE: StrategyState = {
     position: 2,
     avgPrice: 100,
     equity: 10_500,
@@ -2051,6 +2647,12 @@ const STRATEGY_STATE = {
     maxDrawdown: 80,
     maxRunup: 300,
     initialCapital: 10_000,
+    cagr: 12.5,
+    sharpe: 0.84,
+    sortino: 1.21,
+    buyHoldPnl: 320,
+    buyHoldPct: 3.2,
+    outperformance: 180,
 };
 
 describe('handle.context — positive proof the capability is wired end to end', () => {
@@ -2893,5 +3495,169 @@ describe('handle.updateCode — the same indicator runs new code', () => {
         expect(ind.source).toBe(OVERLAY_V2 + '\n// inputs: B');
         expect(ind.inputs.map((i) => i.key)).toEqual(['B']);
         expect(engine.runCount[ind.id]).toBe(runsBefore + 1); // the superseded edit never executed
+    });
+});
+
+describe('handle.updateCode — the outcome, rollback and declared defaults', () => {
+    const V1 = '//@version=5\nindicator("A", overlay=true)\nplot(close)';
+    const V2 = '//@version=5\nindicator("A", overlay=true)\nplot(open)';
+
+    async function makeChart(opts: { live?: boolean } = {}) {
+        const renderer = new FakeRenderer();
+        const engine = new MockEngine();
+        const chart = new Vela({} as unknown as HTMLElement, { live: opts.live ?? false, volume: false }, { renderer, engines: [engine], dataFeed: new MockDataFeed() });
+        await chart.ready();
+        await flush();
+        return { chart, renderer, engine };
+    }
+
+    /** Run `fn` with console.error silenced — failures log by design. */
+    async function quietly<T>(fn: () => Promise<T>): Promise<T> {
+        const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        try {
+            return await fn();
+        } finally {
+            spy.mockRestore();
+        }
+    }
+
+    it('resolves ok once the new code has run, and an unchanged source resolves at once', async () => {
+        const { chart, engine } = await makeChart();
+        const ind = chart.addIndicator(V1);
+        await flush();
+        const runsBefore = engine.runCount[ind.id]!;
+        await expect(ind.updateCode(V2)).resolves.toEqual({ ok: true, error: null });
+        expect(engine.runCount[ind.id]).toBe(runsBefore + 1);
+        await expect(ind.updateCode(V2)).resolves.toEqual({ ok: true, error: null });
+        expect(engine.runCount[ind.id]).toBe(runsBefore + 1);
+    });
+
+    it('an edited input survives; one still on its old default takes the NEW default — computed once', async () => {
+        const { chart, engine } = await makeChart();
+        const ind = chart.addIndicator(V1 + '\n// inputs: Length,Speed');
+        await flush();
+        ind.setInput('Speed', 21); // the user's edit
+        await flush();
+        const runsBefore = engine.runLengths[ind.id]!.length;
+
+        const result = await ind.updateCode(V2 + '\n// inputs: Length,Speed\n// default: 20');
+        expect(result.ok).toBe(true);
+        expect(ind.inputValues()).toEqual({ Length: 20, Speed: 21 });
+        // Exactly one run of the new code, already with its final values — never a pass
+        // with the old default first.
+        expect(engine.runLengths[ind.id]!.slice(runsBefore)).toEqual([20]);
+    });
+
+    it('a runtime failure on trial puts the previous code back with its values — no second instance', async () => {
+        const { chart, renderer, engine } = await makeChart();
+        const ind = chart.addIndicator(V1);
+        await flush();
+        ind.setInput('Length', 21);
+        await flush();
+        const errors: string[] = [];
+        ind.on('error', ({ error }) => errors.push(error.message));
+        const runsBefore = engine.runCount[ind.id]!;
+
+        const result = await quietly(() => ind.updateCode(V2 + '\n// default: 20\n// runtime-broken'));
+        await flush();
+        expect(result.ok).toBe(false);
+        expect(result.error?.message).toBe('mock: runtime error');
+        expect(errors).toEqual(['mock: runtime error']);
+        expect(ind.source).toBe(V1); // the working code is back…
+        expect(ind.inputValues()).toEqual({ Length: 21 }); // …with the user's values
+        expect(ind.inputs.map((i) => i.defval)).toEqual([14]); // …and its own schema
+        expect(engine.runCount[ind.id]).toBe(runsBefore + 1); // and it runs again
+        expect(engine.runLengths[ind.id]!.slice(-1)).toEqual([21]);
+        expect(chart.indicators().map((h) => h.id)).toEqual([ind.id]);
+        expect(renderer.removed).not.toContain(ind.id);
+    });
+
+    it('an asynchronous runtime failure on a live chart restarts the previous stream', async () => {
+        const { chart, engine } = await makeChart({ live: true });
+        const ind = chart.addIndicator(V1);
+        await flush();
+        engine.emitStream(ind.id);
+        await flush();
+
+        const result = await quietly(() => ind.updateCode(V2 + '\n// runtime-broken-async'));
+        expect(result.ok).toBe(false);
+        expect(ind.source).toBe(V1);
+        expect(engine.streamStops[ind.id]).toBe(1); // the original stream stopped for the trial…
+        expect(engine.streamStarts[ind.id]).toBe(2); // …and was opened again afterwards
+        engine.emitStream(ind.id);
+        await flush();
+        expect(chart.indicators()).toHaveLength(1);
+    });
+
+    it('a compile failure resolves ok: false and never touches the running script', async () => {
+        const { chart, engine } = await makeChart({ live: true });
+        const ind = chart.addIndicator(V1);
+        await flush();
+        engine.emitStream(ind.id);
+        await flush();
+        const result = await quietly(() => ind.updateCode(V2 + '\n// broken'));
+        expect(result).toEqual({ ok: false, error: expect.objectContaining({ message: 'mock: syntax error' }) });
+        expect(engine.streamStops[ind.id] ?? 0).toBe(0);
+        expect(ind.source).toBe(V1);
+    });
+
+    it('a hidden indicator resolves after the compile check, without computing', async () => {
+        const { chart, engine } = await makeChart();
+        const ind = chart.addIndicator(V1);
+        await flush();
+        ind.setVisible(false);
+        const runsBefore = engine.runCount[ind.id]!;
+        await expect(ind.updateCode(V2)).resolves.toEqual({ ok: true, error: null });
+        expect(ind.source).toBe(V2);
+        expect(engine.runCount[ind.id]).toBe(runsBefore);
+        // …and a hidden update that does not compile still says so.
+        const failed = await quietly(() => ind.updateCode(V2 + '\n// broken'));
+        expect(failed.ok).toBe(false);
+        expect(ind.source).toBe(V2);
+    });
+
+    it('hiding or removing mid-trial settles the pending update', async () => {
+        const { chart, engine } = await makeChart({ live: true });
+        const a = chart.addIndicator(V1);
+        const b = chart.addIndicator(V1);
+        await flush();
+        engine.emitStream(a.id);
+        engine.emitStream(b.id);
+        await flush();
+
+        const hidden = a.updateCode(V2); // live: on trial until the stream emits
+        const removed = b.updateCode(V2);
+        await flush();
+        a.setVisible(false);
+        b.remove();
+        await expect(hidden).resolves.toEqual({ ok: true, error: null });
+        expect((await removed).ok).toBe(false);
+    });
+
+    it('two quick edits settle together, with the outcome of the latest', async () => {
+        const { chart } = await makeChart();
+        const ind = chart.addIndicator(V1);
+        await flush();
+        const first = ind.updateCode(V2 + '\n// inputs: A');
+        const second = ind.updateCode(V2 + '\n// inputs: B');
+        await expect(Promise.all([first, second])).resolves.toEqual([
+            { ok: true, error: null },
+            { ok: true, error: null },
+        ]);
+        expect(ind.inputs.map((i) => i.key)).toEqual(['B']);
+    });
+
+    it('a native indicator resolves ok: false', async () => {
+        const { chart } = await makeChart();
+        registerNativeIndicator(testNativeDescriptor);
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        try {
+            const native = chart.addNativeIndicator(testNativeDescriptor.type);
+            await flush();
+            expect((await native.updateCode(V1)).ok).toBe(false);
+        } finally {
+            warn.mockRestore();
+            unregisterNativeIndicator(testNativeDescriptor.type);
+        }
     });
 });

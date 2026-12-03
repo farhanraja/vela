@@ -10,6 +10,7 @@ import {
     drawingLabel,
     drawingMeta,
     drawingUnits,
+    emptyGroupsIn,
     groupOf,
     groupState,
     groupTokenIndex,
@@ -98,6 +99,14 @@ describe('buildTree — the unified stack', () => {
         expect(names(tree[0]!)).toEqual(['b', 'price', 'a']);
     });
 
+    it('on a shared key, follows the paint order zOrder lists, not the pane listing', () => {
+        // zOrder comes back to front as the indicators paint: b paints after a, so b is in front,
+        // and both paint after the candles that share their key.
+        const p = pane('price', 'price', 0, [{ id: 'a' }, { id: 'b' }]);
+        const tree = buildTree(snap({ panes: [p], zOrder: [{ id: 'a', z: 0 }, { id: 'b', z: 0 }], candleZ: 0 }));
+        expect(names(tree[0]!)).toEqual(['b', 'a', 'price']);
+    });
+
     it('interleaves drawings into the column by their z — under the candles, between overlays', () => {
         const p = pane('price', 'price', 0, [{ id: 'a' }, { id: 'b' }]);
         const drawings = [draw('deep', 'price', -9), draw('mid', 'price', -1), draw('top', 'price', 7)];
@@ -163,6 +172,22 @@ describe('buildTree — the unified stack', () => {
         // The bundle sits where m2 (front-most member, z 5) sits, carrying m1 with it.
         expect(names(tree[0]!)).toEqual(['loose', 'm2', 'm1', 'a', 'price']);
         expect(tree[0]!.items[1]).toMatchObject({ kind: 'unit', unit: { kind: 'group' } });
+    });
+
+    it('a group started empty leads the main chart, in front of every drawing and series', () => {
+        const p = pane('price', 'price', 0, [{ id: 'a' }]);
+        const drawings = [draw('d1', 'price', 9)];
+        const groups: DrawGroup[] = [{ id: 'g1', name: 'Group 1', ids: [], pane: 'price' }];
+        for (const interleave of [true, false]) {
+            const tree = buildTree(snap({ panes: [p], zOrder: [{ id: 'a', z: 20 }], drawings, groups, interleave }));
+            expect(tree[0]!.items[0]).toMatchObject({ kind: 'unit', unit: { kind: 'group', group: { id: 'g1' }, members: [] } });
+            // It holds no drawings, so the stack itself is unchanged.
+            expect(names(tree[0]!)).toEqual(interleave ? ['a', 'd1', 'price'] : ['d1', 'a', 'price']);
+        }
+    });
+
+    it('a chart holding only an empty group is not an empty tree', () => {
+        expect(treeIsEmpty(buildTree(snap({ groups: [{ id: 'g1', name: 'Group 1', ids: [] }] })))).toBe(false);
     });
 
     it('is empty only when nothing but the candles is on the chart', () => {
@@ -290,7 +315,7 @@ describe('paneLabel', () => {
 
     it('falls back to the handle title, then to the slot number when the pane is empty', () => {
         expect(paneLabel(pane('p1', 'study', 1, [{ id: 'x', title: '' }]), () => 'MACD')).toBe('MACD');
-        expect(paneLabel(pane('p2', 'study', 2), () => undefined)).toBe('Pane 3');
+        expect(paneLabel(pane('p2', 'study', 2), () => undefined)).toBe('Panel 3');
     });
 });
 
@@ -323,6 +348,18 @@ describe('drawingUnits', () => {
         expect(units[0]).toMatchObject({ kind: 'group' });
         expect(units[0]!.kind === 'group' && units[0]!.members.map((m) => m.id)).toEqual(['d3', 'd1']);
         expect(units[1]).toMatchObject({ kind: 'draw', drawing: expect.objectContaining({ id: 'd2' }) });
+    });
+
+    it('an empty group shows in its own panel, or in the main chart once that panel is gone', () => {
+        const groups: DrawGroup[] = [
+            { id: 'here', name: 'A', ids: [], pane: 'p2' },
+            { id: 'gone', name: 'B', ids: [], pane: 'p9' },
+            { id: 'main', name: 'C', ids: [] },
+            { id: 'full', name: 'D', ids: ['d1'], pane: 'p2' },
+        ];
+        const paneIds = new Set(['price', 'p2']);
+        expect(emptyGroupsIn(groups, 'p2', paneIds).map((g) => g.id)).toEqual(['here']);
+        expect(emptyGroupsIn(groups, 'price', paneIds).map((g) => g.id)).toEqual(['gone', 'main']);
     });
 
     it('groupOf finds a drawing\'s bundle, or nothing', () => {
@@ -376,6 +413,19 @@ describe('group state and membership', () => {
             { id: 'g2', name: 'Group 2', ids: ['d3'] },
         ]);
         expect(removeFromGroups(groups, ['d3'])).toEqual([{ id: 'g1', name: 'Group 1', ids: ['d1', 'd2'] }]);
+    });
+
+    it('a group started empty waits for its first drawing, then dissolves like any other once emptied', () => {
+        const fresh = g('g1', 'Group 1', []);
+        // Pruning and unrelated moves leave it alone while it waits.
+        expect(pruneGroups([fresh], new Set(['d1']))).toEqual([fresh]);
+        expect(removeFromGroups([fresh, g('g2', 'Group 2', ['d1', 'd2'])], ['d1'])).toEqual([fresh, g('g2', 'Group 2', ['d2'])]);
+        const joined = assignToGroup([fresh], 'g1', ['d1']);
+        expect(joined).toEqual([g('g1', 'Group 1', ['d1'])]);
+        // Its last drawing leaving takes it away, as it would any group.
+        expect(removeFromGroups(joined, ['d1'])).toEqual([]);
+        expect(pruneGroups(joined, new Set())).toEqual([]);
+        expect(assignToGroup([...joined, g('g2', 'Group 2', ['d2'])], 'g2', ['d1'])).toEqual([g('g2', 'Group 2', ['d2', 'd1'])]);
     });
 
     it('joining a group is exclusive — the drawing leaves the one it was in', () => {

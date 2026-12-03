@@ -19,11 +19,11 @@ Yes — pass your own bars via the `data` option. No network call, no key, nothi
 new Vela('#chart', { data: myBars, timeframe: '1h' });
 ```
 
-`data` and provider fetch are mutually exclusive. With offline `data`, `timeframe` is still used for bar spacing and axis labels; `provider`/`symbol`/`bars` are ignored. This is the recommended path for first runs, demos, and tests. See [examples.md](./examples.md).
+`data` and provider fetch are mutually exclusive. With offline `data`, `timeframe` is still used for bar spacing and axis labels; `symbol`/`bars` are ignored. This is the recommended path for first runs, demos, and tests. See [examples.md](./examples.md).
 
 ## How does live mode work?
 
-Set `live: true`. On top of the loaded history, the chart subscribes to ticks: the forming (last) candle updates in place, and a new bar is appended when the interval rolls over. Indicators recompute as bars change, and you can observe ticks with `chart.on('bar', …)`. The forming bar is never cached as closed history. With offline `data`, the live example synthesizes ticks locally — still no network.
+Set `live: true`. On top of the loaded history, the chart subscribes to ticks: the forming (last) candle updates in place, and a new bar is appended when the interval rolls over. A candle whose final values the source confirms after the next one opened is replaced with them. Indicators recompute as bars change, and you can observe ticks with `chart.on('bar', …)`. The forming bar is never cached as closed history. Live updates come from a data provider: bars you pass as `data` have no source of ticks, so they stay exactly as given even with `live: true`. To stream real updates onto your own bars, register a [data provider](./data-providers.md) that implements `subscribe`.
 
 ## How do I turn off caching?
 
@@ -71,6 +71,34 @@ time + price, so restored drawings land on the right bars regardless of the curr
 
 Construct with `drawings: false` (or call `chart.drawings.showToolbar(false)`). The bar disappears,
 but the whole `chart.drawings` API keeps working headlessly.
+
+## How do I draw my own filled shapes and labels on the chart?
+
+Pick the route by who owns the shape:
+
+- **Shapes the user can see and edit** — add drawing tools from code:
+  `chart.drawings.add('box', { anchors })` for a filled rectangle, `'polyline'` for a
+  polygon, `'text'` for a label, and `'position'` for a risk/reward box with entry, stop and
+  target. Lock one with `chart.drawings.lock(id)` to keep it from being edited. See
+  [driving drawings from code](./drawing-tools.md#driving-drawings-from-code).
+- **A shape of your own that the user places and edits** — register a drawing tool with
+  `defineDrawing` from `@luxalgo/vela/plugin`. You describe the tool as a list of shapes (lines,
+  paths, filled areas, text, markers, axis tags), and it joins the toolbar with its own
+  placement, handles, settings, undo and saving. See
+  [custom tools](./drawing-tools.md#custom-tools).
+- **Shapes your script computes** — an indicator script draws boxes, polylines, labels, lines
+  and fills through its engine (Pine Script's `box.new`, `polyline.new`, `label.new`, …), and
+  they follow the indicator through recomputes, replays and pane moves.
+- **Your own overlay graphics** — register a renderer layer with the plugin SDK. The layer gets
+  its own canvas, repainted with the chart, with the time and price to pixel mapping, so the
+  shapes stay aligned through pans, zooms and redraws. See
+  [renderer layers](../contributing/plugin-sdk.md#renderer-layers--registerrendererlayer).
+
+## Why doesn't a horizontal line's title show on the chart?
+
+A horizontal line from a script (Pine Script's `hline()`) draws the line only: the chart
+keeps its `title` but never paints it. To put text next to a level, draw a label at that
+price.
 
 ## Can I remove the in-chart Vela™ logo?
 

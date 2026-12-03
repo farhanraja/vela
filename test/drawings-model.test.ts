@@ -113,7 +113,9 @@ describe('drawings/Ray Box TextLabel', () => {
         expect(b.style.fillColor).toBeTruthy(); // default fill
         expect(b.hitTest(25, 75, proj, 5)).toBe(true); // inside the filled rect
         expect(b.priceRange()).toEqual({ min: 0, max: 50 });
-        expect(b.handlePoints(proj)).toEqual([[0, 100], [50, 50]]);
+        const handles = b.handlePoints(proj);
+        expect(handles).toHaveLength(8); // four corners + four edge midpoints
+        expect(handles.slice(0, 2)).toEqual([[0, 100], [50, 50]]); // the anchor corners come first
     });
     it('TextLabel starts empty (typed inline) with an approximate hit box', () => {
         const t = createDrawing('text', { paneId: 'price', anchors: [{ time: 10, price: 50 }] })!;
@@ -327,5 +329,28 @@ describe('drawings/migrate', () => {
         const doc = migrate({ version: 1, drawings: [good, { id: 'x' }, null, { ...good, anchors: 'no' }] });
         expect(doc.drawings.length).toBe(1);
         expect(doc.drawings[0]!.id).toBe('dw-1');
+    });
+    it('drops entries whose anchor time or price is not a finite number', () => {
+        const base: SerializedDrawing = {
+            id: 'ok-1',
+            type: 'trendline',
+            paneId: 'price',
+            anchors: [
+                { time: 1000, price: 10 },
+                { time: 2000, price: 20 },
+            ],
+            style: { lineColor: '#fff', lineWidth: 1, lineStyle: 'solid' },
+            locked: false,
+            visible: true,
+            zIndex: 1,
+            createdAt: 0,
+        };
+        const bad = [NaN, Infinity, -Infinity].flatMap((v, i) => [
+            { ...base, id: `bad-time-${i}`, anchors: [base.anchors[0]!, { time: v, price: 20 }] },
+            { ...base, id: `bad-price-${i}`, anchors: [{ time: 1000, price: v }, base.anchors[1]!] },
+        ]);
+        const doc = migrate({ version: 1, drawings: [base, ...bad, { ...base, id: 'ok-2' }] });
+        expect(doc.drawings.map((d) => d.id)).toEqual(['ok-1', 'ok-2']);
+        expect(doc.drawings[0]).toEqual(base);
     });
 });

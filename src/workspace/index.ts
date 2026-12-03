@@ -21,9 +21,9 @@ export {
     layoutShape,
     GRID_PICKER_MAX,
 } from './layouts';
-export type { LayoutDefinition, LayoutShape, TrackSizes } from './layouts';
+export type { LayoutDefinition, LayoutRegistration, LayoutShape, TrackSizes } from './layouts';
 export { evenTracks, resizeTracks, trackOffsets } from './splitters';
 export { syncTargets, rangesWithin } from './sync';
 export type { SyncKind, SyncSetting, SyncOptions } from './sync';
 export { encodeState, decodeState, sanitizeState, memoryStorageAdapter } from './persist';
-export type { WorkspaceState, CellState, ChartState, PanelsState, WorkspaceStorage } from './persist';
+export type { WorkspaceState, CellState, ChartState, PanelsState, DrawingToolsState, WorkspaceStorage } from './persist';

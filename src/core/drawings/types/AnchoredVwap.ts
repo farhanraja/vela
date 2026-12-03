@@ -1,8 +1,10 @@
+import { msg } from '../../i18n/message';
 import { Drawing, type AnchorSlot, type SerializedDrawing } from '../Drawing';
 import type { LineStyle } from '../../model/series';
 import type { Projector } from '../geometry';
 import type { SettingsSchema } from '../schema';
-import { distToSegment, pointInPolygon, handleAt } from '../hittest';
+import { distToSegment, handleAt } from '../hittest';
+import { isTransparentStrokeColor } from '../style';
 import { INFO } from '../../palette';
 
 /** One OHLCV bar the VWAP accumulates over (typical price × volume). */
@@ -171,16 +173,12 @@ export class AnchoredVwap extends Drawing {
         return mid.length > 0 ? { mid, upper, lower } : null;
     }
 
-    /** The band outline polygon (upper edge left→right, then lower edge right→left). */
-    private bandPolygon(L: VwapLayout): Array<[number, number]> {
-        return [...L.upper, ...[...L.lower].reverse()];
-    }
-
     hitTest(px: number, py: number, proj: Projector, tol: number): boolean {
         const L = this.layout(proj);
         if (!L) return false;
-        if (pointInPolygon(px, py, this.bandPolygon(L))) return true;
-        return polylineHit(px, py, L.mid, tol) || polylineHit(px, py, L.upper, tol) || polylineHit(px, py, L.lower, tol);
+        return polylineHit(px, py, L.mid, tol)
+            || (!isTransparentStrokeColor(this.vwap.upperColor) && polylineHit(px, py, L.upper, tol))
+            || (!isTransparentStrokeColor(this.vwap.lowerColor) && polylineHit(px, py, L.lower, tol));
     }
 
     handlePoints(proj: Projector): Array<[number, number]> {
@@ -222,12 +220,12 @@ export class AnchoredVwap extends Drawing {
         // style, the band multiplier, the two band-line colors, and the fill).
         return {
             fields: [
-                { path: 'vwap.midColor', label: 'VWAP color', kind: 'color', group: 'line' },
-                { path: 'vwap.midStyle', label: 'VWAP style', kind: 'lineStyle', group: 'line' },
-                { path: 'vwap.multiplier', label: 'Band multiplier', kind: 'number', min: 0.5, max: 5, step: 0.5, group: 'behavior' },
-                { path: 'vwap.upperColor', label: 'Upper band color', kind: 'color', group: 'line' },
-                { path: 'vwap.lowerColor', label: 'Lower band color', kind: 'color', group: 'line' },
-                { path: 'vwap.bandFill', label: 'Band fill', kind: 'color', group: 'fill' },
+                { path: 'vwap.midColor', label: msg('drawing.anchoredvwap.vwapMidColor', 'VWAP color'), kind: 'color', group: 'line' },
+                { path: 'vwap.midStyle', label: msg('drawing.anchoredvwap.vwapMidStyle', 'VWAP style'), kind: 'lineStyle', group: 'line' },
+                { path: 'vwap.multiplier', label: msg('drawing.anchoredvwap.vwapMultiplier', 'Band multiplier'), kind: 'number', min: 0.5, max: 5, step: 0.5, group: 'behavior' },
+                { path: 'vwap.upperColor', label: msg('drawing.anchoredvwap.vwapUpperColor', 'Upper band color'), kind: 'color', group: 'line' },
+                { path: 'vwap.lowerColor', label: msg('drawing.anchoredvwap.vwapLowerColor', 'Lower band color'), kind: 'color', group: 'line' },
+                { path: 'vwap.bandFill', label: msg('drawing.anchoredvwap.vwapBandFill', 'Band fill'), kind: 'color', group: 'fill' },
             ],
         };
     }

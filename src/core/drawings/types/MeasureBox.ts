@@ -1,13 +1,11 @@
+import { msg } from '../../i18n/message';
+import type { Translator } from '../../i18n/types';
 import { Drawing, type AnchorSlot, type SerializedDrawing } from '../Drawing';
 import type { Projector } from '../geometry';
+import { measureLines } from '../measureText';
 import type { SettingsSchema } from '../schema';
 import { LINE_FIELDS, TEXT_SIZE_OPTIONS } from '../schema';
 import { pointInBox, handleAt } from '../hittest';
-
-/** Signed value with 2 decimals (e.g. "+523.45"). */
-function signed(n: number): string {
-    return `${n >= 0 ? '+' : ''}${n.toFixed(2)}`;
-}
 
 /** A compact duration string for a millisecond span (e.g. "2d 4h", "3h 15m"). */
 export function formatDuration(ms: number): string {
@@ -57,12 +55,13 @@ export abstract class MeasureBox extends Drawing {
     // Placed click-move-click (the inherited 'click' mode): first click sets a corner, the second
     // sets the opposite one — consistent with the box/Gann tools.
 
-    /** The measurement lines, filtered by the enabled toggles. */
-    measureLabel(proj: Projector): string[] {
-        const lines: string[] = [];
-        if (this.showPrice) lines.push(this.priceLabel());
-        if (this.showDate) lines.push(this.timeLabel(proj));
-        return lines;
+    /** The measurement lines, filtered by the enabled toggles, in `i18n`'s language
+     *  (English without one): the headline, then the quieter detail line. */
+    measureLabel(proj: Projector, i18n?: Translator): string[] {
+        const a = this.anchors[0];
+        const b = this.anchors[1];
+        if (!a || !b) return [];
+        return measureLines(a, b, proj, this.paneId, i18n, { price: this.showPrice, time: this.showDate });
     }
 
     /** Up (later price ≥ earlier) → green; else red. */
@@ -70,26 +69,6 @@ export abstract class MeasureBox extends Drawing {
         const a = this.anchors[0];
         const b = this.anchors[1];
         return a != null && b != null && b.price >= a.price;
-    }
-
-    /** Formatted `Δprice (Δ%)` between the two anchors. */
-    protected priceLabel(): string {
-        const a = this.anchors[0];
-        const b = this.anchors[1];
-        if (!a || !b) return '';
-        const delta = b.price - a.price;
-        const percent = a.price !== 0 ? (delta / a.price) * 100 : 0;
-        return `${signed(delta)} (${signed(percent)}%)`;
-    }
-
-    /** Formatted `N bars, duration` between the two anchors (bars only when the projector knows). */
-    protected timeLabel(proj: Projector): string {
-        const a = this.anchors[0];
-        const b = this.anchors[1];
-        if (!a || !b) return '';
-        const duration = formatDuration(b.time - a.time);
-        const bars = proj.barsBetween ? Math.round(proj.barsBetween(a.time, b.time)) : null;
-        return bars != null ? `${bars} bars, ${duration}` : duration;
     }
 
     private rect(proj: Projector): { x1: number; y1: number; x2: number; y2: number } | null {
@@ -132,11 +111,11 @@ export abstract class MeasureBox extends Drawing {
     schema(): SettingsSchema {
         return {
             fields: [
-                { path: 'showPrice', label: 'Show price', kind: 'boolean', group: 'behavior' },
-                { path: 'showDate', label: 'Show date', kind: 'boolean', group: 'behavior' },
+                { path: 'showPrice', label: msg('drawing.measure.showPrice', 'Show price'), kind: 'boolean', group: 'behavior' },
+                { path: 'showDate', label: msg('drawing.measure.showDate', 'Show date'), kind: 'boolean', group: 'behavior' },
                 ...LINE_FIELDS.filter((f) => f.path !== 'style.lineColor'), // box border (the fill is direction-tinted)
-                { path: 'text.color', label: 'Text color', kind: 'color', group: 'text' },
-                { path: 'text.size', label: 'Text size', kind: 'select', options: TEXT_SIZE_OPTIONS, group: 'text' },
+                { path: 'text.color', label: msg('drawing.field.textColor', 'Text color'), kind: 'color', group: 'text' },
+                { path: 'text.size', label: msg('drawing.field.textSize', 'Text size'), kind: 'select', options: TEXT_SIZE_OPTIONS, group: 'text' },
             ],
         };
     }

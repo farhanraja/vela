@@ -10,12 +10,15 @@
 //
 // `registerLayout` is the SDK seam: plugins/hosts add denser grids or bespoke
 // arrangements, and every workspace layout picker reads the registry live.
+import { msg, withValues } from '../core/i18n/message';
+import { sourceText, textOf } from '../core/i18n/text';
+import type { MessageLike, Translator } from '../core/i18n/types';
 
 /** One registered workspace layout. */
 export interface LayoutDefinition {
     /** Stable id (`'4'`, `'2h'`, a plugin's `'6-tall'`, …) — re-registering replaces. */
     id: string;
-    /** Human-readable label for layout pickers. */
+    /** Human-readable label for layout pickers, in the language it was read in. */
     label: string;
     /** Column track weights (`fr` units), left to right. */
     cols: number[];
@@ -38,28 +41,50 @@ export interface LayoutDefinition {
 /** Grid track sizes overriding a layout's declared weights (splitter drags). */
 // TrackSizes is part of the shared state document (`src/state/document.ts`).
 import type { TrackSizes } from '../state/document';
+import { svg16 } from '../core/icons';
 
 export type { TrackSizes } from '../state/document';
 
+/** What {@link registerLayout} takes: a definition whose label may be a message
+ *  (`msg()`), read in each picker's language. */
+export type LayoutRegistration = Omit<LayoutDefinition, 'label'> & { label: MessageLike };
+
+/** Registered layouts, labelled in English (a plain-string label as given). */
 const registry = new Map<string, LayoutDefinition>();
+/** Each registered layout's label as registered — a message reads per language. */
+const labels = new Map<string, MessageLike>();
 
 /** Register (or replace) a workspace layout. Pickers read the registry live. */
-export function registerLayout(def: LayoutDefinition): void {
-    registry.set(def.id, def);
+export function registerLayout(def: LayoutRegistration): void {
+    // A plain-string label is kept as given: the registered object is what reads come back as.
+    registry.set(def.id, typeof def.label === 'string' ? (def as LayoutDefinition) : { ...def, label: sourceText(def.label) });
+    labels.set(def.id, def.label);
 }
 
 export function unregisterLayout(id: string): void {
     registry.delete(id);
+    labels.delete(id);
 }
 
-/** The definition behind a layout id (undefined for unknown ids). */
-export function layoutDefinition(id: string): LayoutDefinition | undefined {
-    return registry.get(id);
+/** `def` labelled in `i18n`'s language — the same object when the label reads the same. */
+function inLanguage(def: LayoutDefinition, i18n: Translator | null | undefined): LayoutDefinition {
+    const grid = GRID_ID_RE.exec(def.id);
+    const message = labels.get(def.id) ?? (grid ? gridLabel(Number(grid[1]), Number(grid[2])) : def.label);
+    const label = textOf(i18n, message);
+    return label === def.label ? def : { ...def, label };
 }
 
-/** Every registered layout (registration order) — drives layout pickers. */
-export function layouts(): LayoutDefinition[] {
-    return [...registry.values()];
+/** The definition behind a layout id (undefined for unknown ids), labelled in `i18n`'s
+ *  language (English without one). Read it again after `locale:changed`. */
+export function layoutDefinition(id: string, i18n?: Translator | null): LayoutDefinition | undefined {
+    const def = registry.get(id);
+    return def && inLanguage(def, i18n);
+}
+
+/** Every registered layout (registration order), labelled in `i18n`'s language (English
+ *  without one) — drives layout pickers. Read it again after `locale:changed`. */
+export function layouts(i18n?: Translator | null): LayoutDefinition[] {
+    return [...registry.values()].map((def) => inLanguage(def, i18n));
 }
 
 /** Canonical slot ids `c1`…`cN`. */
@@ -69,11 +94,11 @@ function slots(n: number): Array<{ id: string }> {
 
 /** Register the built-in presets (idempotent — called by the workspace entry point). */
 export function registerBuiltinLayouts(): void {
-    registerLayout({ id: '1', label: 'Single', cols: [1], rows: [1], cells: slots(1) });
-    registerLayout({ id: '2h', label: '2 side by side', cols: [1, 1], rows: [1], cells: slots(2) });
-    registerLayout({ id: '2v', label: '2 stacked', cols: [1], rows: [1, 1], cells: slots(2) });
-    registerLayout({ id: '4', label: '4 grid', cols: [1, 1], rows: [1, 1], cells: slots(4) });
-    registerLayout({ id: '8', label: '8 grid', cols: [1, 1, 1, 1], rows: [1, 1], cells: slots(8) });
+    registerLayout({ id: '1', label: msg('workspace.layout.single', 'Single'), cols: [1], rows: [1], cells: slots(1) });
+    registerLayout({ id: '2h', label: msg('workspace.layout.sideBySide', '2 side by side'), cols: [1, 1], rows: [1], cells: slots(2) });
+    registerLayout({ id: '2v', label: msg('workspace.layout.stacked', '2 stacked'), cols: [1], rows: [1, 1], cells: slots(2) });
+    registerLayout({ id: '4', label: msg('workspace.layout.grid4', '4 grid'), cols: [1, 1], rows: [1, 1], cells: slots(4) });
+    registerLayout({ id: '8', label: msg('workspace.layout.grid8', '8 grid'), cols: [1, 1, 1, 1], rows: [1, 1], cells: slots(8) });
 }
 
 // ── dynamic layouts (the topbar's grid picker) ──────────────────────────────
@@ -96,6 +121,13 @@ const GRID_BUILTIN_IDS: Record<string, string> = {
     '2x4': '8',
 };
 
+const GRID_LABEL = msg('workspace.layout.grid', '{cols} × {rows} grid');
+
+/** A synthesized grid's name, width first ("3 × 2" = 3 wide, 2 tall), like the picker's caption. */
+function gridLabel(rows: number, cols: number): MessageLike {
+    return withValues(GRID_LABEL, { cols, rows });
+}
+
 const clampTrack = (n: number): number => Math.max(1, Math.min(GRID_PICKER_MAX, Math.round(n)));
 
 /**
@@ -103,16 +135,15 @@ const clampTrack = (n: number): number => Math.max(1, Math.min(GRID_PICKER_MAX, 
  * picker canvas. Geometry matching a registered classic preset returns that preset
  * (id `'4'`, `'2h'`, …); anything else synthesizes a `g<rows>x<cols>` definition.
  */
-export function layoutForGrid(rows: number, cols: number): LayoutDefinition {
+export function layoutForGrid(rows: number, cols: number, i18n?: Translator | null): LayoutDefinition {
     const r = clampTrack(rows);
     const c = clampTrack(cols);
     const builtin = GRID_BUILTIN_IDS[`${r}x${c}`];
     const registered = builtin ? registry.get(builtin) : undefined;
-    if (registered) return registered;
+    if (registered) return inLanguage(registered, i18n);
     return {
         id: `g${r}x${c}`,
-        // Width-first label — matches the picker's caption ("3 × 2" = 3 wide, 2 tall).
-        label: `${c} × ${r} grid`,
+        label: textOf(i18n, gridLabel(r, c)),
         cols: Array.from({ length: c }, () => 1),
         rows: Array.from({ length: r }, () => 1),
         cells: slots(r * c),
@@ -164,6 +195,66 @@ export function occupancyGrid(def: LayoutDefinition): string[][] {
     if (def.areas) return def.areas.map((row) => row.trim().split(/\s+/));
     const cols = def.cols.length;
     return def.rows.map((_, r) => def.cols.map((_, c) => def.cells[r * cols + c]?.id ?? `·${r}x${c}`));
+}
+
+/** The glyph's frame: a 13px square inset 1.5px in the 16px box. */
+const GLYPH_MIN = 1.5;
+const GLYPH_SPAN = 13;
+
+/** Track boundaries on the glyph frame, proportional to the declared weights. */
+function glyphStops(weights: readonly number[], n: number): number[] {
+    const w = Array.from({ length: n }, (_, i) => {
+        const v = weights[i];
+        return v !== undefined && Number.isFinite(v) && v > 0 ? v : 1;
+    });
+    const total = w.reduce((a, b) => a + b, 0);
+    const stops = [GLYPH_MIN];
+    let acc = 0;
+    for (const v of w) {
+        acc += v;
+        stops.push(Math.round((GLYPH_MIN + (GLYPH_SPAN * acc) / total) * 100) / 100);
+    }
+    return stops;
+}
+
+/**
+ * A 16px line glyph of a layout's cell arrangement (`<svg>` markup) — PURE. The frame
+ * is the whole grid; a seam is drawn only where two neighboring tracks hold DIFFERENT
+ * slots (the {@link occupancyGrid} rule the splitters follow), so a cell spanning
+ * several tracks reads as one. Seams sit at the declared track weights.
+ */
+export function layoutGlyph(def: LayoutDefinition): string {
+    const grid = occupancyGrid(def);
+    const rows = grid.length;
+    const cols = grid.reduce((n, row) => Math.max(n, row.length), 0);
+    const xs = glyphStops(def.cols, cols);
+    const ys = glyphStops(def.rows, rows);
+    const at = (r: number, c: number): string | undefined => grid[r]?.[c];
+    const seams: string[] = [];
+    for (let c = 1; c < cols; c += 1) {
+        let start = -1;
+        for (let r = 0; r <= rows; r += 1) {
+            const split = r < rows && at(r, c - 1) !== at(r, c);
+            if (split && start < 0) start = r;
+            if (!split && start >= 0) {
+                seams.push(`M${xs[c]} ${ys[start]}V${ys[r]}`);
+                start = -1;
+            }
+        }
+    }
+    for (let r = 1; r < rows; r += 1) {
+        let start = -1;
+        for (let c = 0; c <= cols; c += 1) {
+            const split = c < cols && at(r - 1, c) !== at(r, c);
+            if (split && start < 0) start = c;
+            if (!split && start >= 0) {
+                seams.push(`M${xs[start]} ${ys[r]}H${xs[c]}`);
+                start = -1;
+            }
+        }
+    }
+    const frame = `<rect x="${GLYPH_MIN}" y="${GLYPH_MIN}" width="${GLYPH_SPAN}" height="${GLYPH_SPAN}" rx="1.5"/>`;
+    return svg16(seams.length > 0 ? `${frame}<path d="${seams.join('')}"/>` : frame);
 }
 
 /** Inline styles for the grid container + each cell — PURE (the workspace applies them). */

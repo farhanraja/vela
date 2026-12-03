@@ -1,5 +1,8 @@
+import { msg } from '../../../core/i18n/message';
+import { textOf } from '../../../core/i18n/text';
+import type { MessageLike, Translator } from '../../../core/i18n/types';
 import type { VelaTheme } from '../../../core/options';
-import type { Drawing, RegressionStyle, VwapStyle, SerializedDrawing } from '../../../core/drawings';
+import type { Drawing, DrawingToolDefaults, DrawingToolTemplate, RegressionStyle, VwapStyle, SerializedDrawing, SettingsField } from '../../../core/drawings';
 import {
     DEFAULT_DRAWING_COLOR,
     TEXT_SIZE_OPTIONS,
@@ -9,22 +12,80 @@ import {
     DEDEKIND_CURVATURE_OPTIONS,
     MACH_WAVE_COUNT_OPTIONS,
     MACH_NUMBER_OPTIONS,
-    MachFigure,
-    FixedRangeVolumeProfile,
+    FibRatios,
     PositionTool,
     Magnifier,
-    MAGNIFIER_TIMEFRAME_OPTIONS,
     magnifierTimeframeLabel,
+    magnifierTimeframesBelow,
     effectiveFillColor,
 } from '../../../core/drawings';
 import { icon, svg24, svg24Solid } from '../../../core/icons';
+import type { DrawingActionView } from '../../../core/ports/IChartRenderer';
 import { applyChromeTokens } from '../../shared/theme-tokens';
 import { contrastColor } from '../../shared/drawing-geometry';
-import { NumberInput } from '../../../ui/components/number-input';
-import { TextArea } from '../../../ui/components/text-area';
-import { buildColorPicker } from '../../../ui/components/color-picker';
-import { Popover, closeOpenPopovers } from '../../../ui/components/popover';
-import { DrawingSettingsDialog } from './DrawingSettingsDialog';
+import { NumberInput } from '@luxalgo/vela-ui/number-input';
+import { TextArea } from '@luxalgo/vela-ui/text-area';
+import { buildColorPicker } from '@luxalgo/vela-ui/color-picker';
+import { Popover, closeOpenPopovers } from '@luxalgo/vela-ui/popover';
+import { DrawingSettingsPanel, readPath, type DrawingPanelEnv } from './DrawingSettingsPanel';
+import { STYLE_MENU_TEXT, openStyleMenu } from './DrawingStyleMenu';
+import { css } from '@luxalgo/vela-ui/css';
+import { disposeWithin } from '@luxalgo/vela-ui/dispose';
+import { t } from '@luxalgo/vela-ui/t';
+
+
+const TEXT = {
+    icon: msg('drawing.bar.icon', 'Icon'),
+    iconSize: msg('drawing.bar.iconSize', 'Icon size'),
+    lowerTimeframe: msg('drawing.bar.lowerTimeframe', 'Lower timeframe'),
+    upCandles: msg('drawing.bar.upCandles', 'Up candles'),
+    downCandles: msg('drawing.bar.downCandles', 'Down candles'),
+    lineColor: msg('drawing.bar.lineColor', 'Line color'),
+    lineWidth: msg('drawing.bar.lineWidth', 'Line width'),
+    lineStyle: msg('drawing.bar.lineStyle', 'Line style'),
+    fill: msg('drawing.bar.fill', 'Fill'),
+    profitZone: msg('drawing.bar.profitZone', 'Profit zone'),
+    lossZone: msg('drawing.bar.lossZone', 'Loss zone'),
+    midlineColor: msg('drawing.bar.midlineColor', 'Midline color'),
+    midlineStyle: msg('drawing.bar.midlineStyle', 'Midline style'),
+    upperLineColor: msg('drawing.bar.upperLineColor', 'Upper line color'),
+    upperLineStyle: msg('drawing.bar.upperLineStyle', 'Upper line style'),
+    lowerLineColor: msg('drawing.bar.lowerLineColor', 'Lower line color'),
+    lowerLineStyle: msg('drawing.bar.lowerLineStyle', 'Lower line style'),
+    upperFill: msg('drawing.bar.upperFill', 'Upper fill'),
+    lowerFill: msg('drawing.bar.lowerFill', 'Lower fill'),
+    showRSquared: msg('drawing.bar.showRSquared', 'Show R²'),
+    vwapColor: msg('drawing.bar.vwapColor', 'VWAP color'),
+    vwapStyle: msg('drawing.bar.vwapStyle', 'VWAP style'),
+    bandMultiplier: msg('drawing.bar.bandMultiplier', 'Band multiplier'),
+    upperBandColor: msg('drawing.bar.upperBandColor', 'Upper band color'),
+    lowerBandColor: msg('drawing.bar.lowerBandColor', 'Lower band color'),
+    bandFill: msg('drawing.bar.bandFill', 'Band fill'),
+    maxCurvature: msg('drawing.bar.maxCurvature', 'Max curvature'),
+    machNumber: msg('drawing.bar.machNumber', 'Mach number'),
+    waves: msg('drawing.bar.waves', 'Waves'),
+    showPrice: msg('drawing.bar.showPrice', 'Show price'),
+    showDate: msg('drawing.bar.showDate', 'Show date'),
+    textColor: msg('drawing.bar.textColor', 'Text color'),
+    textSize: msg('drawing.bar.textSize', 'Text size'),
+    bold: msg('drawing.bar.bold', 'Bold'),
+    italic: msg('drawing.bar.italic', 'Italic'),
+    text: msg('drawing.bar.text', 'Text'),
+    numbersSize: msg('drawing.bar.numbersSize', 'Numbers size'),
+    labelSize: msg('drawing.bar.labelSize', 'Label size'),
+    settings: msg('drawing.bar.settings', 'Settings'),
+    lock: msg('drawing.bar.lock', 'Lock'),
+    delete: msg('drawing.bar.delete', 'Delete'),
+    label: msg('drawing.bar.label', 'Label…'),
+    more: msg('drawing.bar.more', 'More'),
+    duplicate: msg('drawing.bar.duplicate', 'Duplicate'),
+    bringToFront: msg('drawing.bar.bringToFront', 'Bring to front'),
+    sendToBack: msg('drawing.bar.sendToBack', 'Send to back'),
+    resetSettings: msg('drawing.bar.resetSettings', 'Reset settings'),
+    noLowerTimeframeAvailable: msg('drawing.bar.noLowerTimeframeAvailable', 'No lower timeframe available'),
+    inUse: msg('drawing.bar.inUse', 'In use'),
+};
+
 
 /** A `{ path: value }` patch emitted as the user edits a control. */
 export type SettingsPatch = Record<string, unknown>;
@@ -41,8 +102,20 @@ export interface SettingsActions {
     duplicate(): void;
     resetSettings(): void;
     remove(): void;
-    /** Restore a serialized snapshot (Cancel in the settings dialog). */
+    /** Restore a serialized snapshot (Cancel in the settings panel). */
     restore?(doc: SerializedDrawing): void;
+    /** The saved styles of the drawing's tool. */
+    templates?(): readonly DrawingToolTemplate[];
+    /** Save the drawing's current look as a named style for its tool. */
+    saveTemplate?(name: string): void;
+    /** Delete one of the tool's saved styles. */
+    removeTemplate?(name: string): void;
+    /** Apply a whole set of tool settings (a style) as one edit. */
+    applyToolSettings?(settings: DrawingToolDefaults): void;
+    /** Show a style on the drawing without committing it; `null` puts the drawing back. */
+    preview?(settings: DrawingToolDefaults | null): void;
+    /** The host-contributed actions of the drawing (one drawing only — a multi-selection has none). */
+    extras?(): readonly DrawingActionView[];
 }
 
 /** The value of a control whose drawings disagree — the bar shows it as "mixed" and the first
@@ -50,16 +123,59 @@ export interface SettingsActions {
 export const MIXED: unique symbol = Symbol('mixed');
 export type Mixed = typeof MIXED;
 
-/** The settings paths every one of `drawings` supports — what a multi-selection bar can edit. */
+/** The settings paths every one of `drawings` supports — what a multi-selection bar can edit.
+ *  A read-only row is no setting: its path is never one of them. */
 export function sharedPaths(drawings: readonly Drawing[]): Set<string> {
+    const editable = (d: Drawing): string[] => d.schema().fields.filter((f) => f.kind !== 'readout').map((f) => f.path);
     const [first, ...rest] = drawings;
-    const paths = new Set(first?.schema().fields.map((f) => f.path) ?? []);
+    const paths = new Set(first ? editable(first) : []);
     for (const d of rest) {
-        const own = new Set(d.schema().fields.map((f) => f.path));
+        const own = new Set(editable(d));
         for (const p of paths) if (!own.has(p)) paths.delete(p);
     }
     return paths;
 }
+
+/** The paths the bar's own blocks answer for, on the bar or under its text field: a `quick`
+ *  field at one of them adds no second control. */
+const BAR_PATHS = new Set([
+    'glyph',
+    'size',
+    'magnifier.timeframe',
+    'magnifier.upColor',
+    'magnifier.downColor',
+    'style.lineColor',
+    'style.lineWidth',
+    'style.lineStyle',
+    'style.fillColor',
+    'profitColor',
+    'lossColor',
+    'reg.midColor',
+    'reg.midStyle',
+    'reg.upperColor',
+    'reg.upperStyle',
+    'reg.lowerColor',
+    'reg.lowerStyle',
+    'reg.upperFill',
+    'reg.lowerFill',
+    'reg.showR2',
+    'vwap.midColor',
+    'vwap.midStyle',
+    'vwap.multiplier',
+    'vwap.upperColor',
+    'vwap.lowerColor',
+    'vwap.bandFill',
+    'maxCurvature',
+    'mach',
+    'waveCount',
+    'showPrice',
+    'showDate',
+    'text.value',
+    'text.color',
+    'text.size',
+    'text.bold',
+    'text.italic',
+]);
 
 /** One value read off every drawing: the shared value when they all agree, else {@link MIXED}. */
 export function commonValue<T>(drawings: readonly Drawing[], read: (d: Drawing) => T): T | Mixed {
@@ -94,18 +210,20 @@ function ensureStyles(): void {
     const s = existing ?? document.createElement('style');
     s.id = STYLE_ID;
     s.dataset.rev = STYLE_REV;
-    s.textContent = `
-.vela-dpop-btn{background:transparent;color:var(--vela-fg-muted);transition:background var(--vela-dur-fast) ease,color var(--vela-dur-fast) ease;}
-.vela-dpop-btn:hover{background:var(--vela-hover-strong);color:var(--vela-fg-bright);}
-.vela-dpop-btn[data-active='1']{background:var(--vela-active);color:var(--vela-fg-bright);}
+    s.textContent = css`@layer vela.chrome {
+
+.vela-dpop-btn{background:transparent;color:${t.fg.muted};transition:background ${t.dur.fast} ease,color ${t.dur.fast} ease;}
+.vela-dpop-btn:hover{background:${t.hover.strong};color:${t.fg.bright};}
+.vela-dpop-btn[data-active='1']{background:${t.active};color:${t.fg.bright};}
 /* Mixed (a multi-selection disagrees): the active fill at half strength behind a dashed ring. */
-.vela-dpop-btn[data-active='mixed']{background:var(--vela-hover-strong);color:var(--vela-fg-bright);outline:1px dashed var(--vela-fg-muted);outline-offset:-2px;}
-.vela-dpop-item{background:transparent;transition:background var(--vela-dur-fast) ease;}
-.vela-dpop-item:hover{background:var(--vela-hover-strong);}
-.vela-dpop-item[data-active='1']{background:var(--vela-active);}
+.vela-dpop-btn[data-active='mixed']{background:${t.hover.strong};color:${t.fg.bright};outline:1px dashed ${t.fg.muted};outline-offset:-2px;}
+.vela-dpop-item{background:transparent;transition:background ${t.dur.fast} ease;}
+.vela-dpop-item:hover{background:${t.hover.strong};}
+.vela-dpop-item[data-active='1']{background:${t.active};}
 /* A finger needs a wider grab zone than a cursor — grow the move handle on touch-first
    devices (the glyph stays centered; only the hit target widens). */
-@media (pointer: coarse){.vela-dpop-grip{width:${BTN + 14}px !important;}}`;
+@media (pointer: coarse){.vela-dpop-grip{width:${BTN + 14}px !important;}}
+}`;
     if (!existing) document.head.appendChild(s);
 }
 
@@ -122,7 +240,9 @@ export class DrawingSettingsPopup {
     private el: HTMLDivElement | null = null;
     private tipEl: HTMLDivElement | null = null; // floating hover-label (above/below the toolbar)
     private textPanel: HTMLDivElement | null = null;
-    private readonly settingsDialog: DrawingSettingsDialog;
+    private readonly panel: DrawingSettingsPanel;
+    /** The single drawing the bar is open on (a multi-selection has no settings panel). */
+    private current: { drawing: Drawing; actions: SettingsActions; anchor: PopupAnchor | null } | null = null;
     private colorPop: Popover | null = null;
     private colorOwner: HTMLElement | null = null;
     private menuPop: Popover | null = null;
@@ -133,25 +253,45 @@ export class DrawingSettingsPopup {
     constructor(
         private readonly host: HTMLElement,
         theme: VelaTheme,
-        /** One chart bar in ms — timeframe pickers drop the choices at/above it. */
-        private readonly chartBarMs: () => number = () => 0,
+        /** What the chart tells the bar and its settings panel (its timeframe, time zone, price precision). */
+        env: Partial<DrawingPanelEnv> = {},
     ) {
         this.theme = theme;
-        this.settingsDialog = new DrawingSettingsDialog(host, theme);
+        this.chartBarMs = env.chartBarMs ?? (() => 0);
+        this.i18n = env.i18n ?? null;
+        this.panel = new DrawingSettingsPanel(host, theme, {
+            chartBarMs: this.chartBarMs,
+            timeZone: env.timeZone ?? (() => 'UTC'),
+            priceDecimals: env.priceDecimals ?? (() => null),
+            ...(env.i18n ? { i18n: env.i18n } : {}),
+        });
     }
 
-    /** The magnifier timeframe choices strictly below the chart's own bar duration
-     *  (`auto` rides along while at least one concrete lower step exists). */
-    private lowerTimeframeOptions(): Array<{ value: string; label: string; ms: number }> {
-        const chartMs = this.chartBarMs();
-        if (!(chartMs > 0)) return [...MAGNIFIER_TIMEFRAME_OPTIONS];
-        const lower = MAGNIFIER_TIMEFRAME_OPTIONS.filter((o) => o.ms > 0 && o.ms < chartMs);
-        return lower.length > 0 ? [MAGNIFIER_TIMEFRAME_OPTIONS[0]!, ...lower] : [];
+    /** The chart's translator (absent: English). */
+    private readonly i18n: (() => Translator) | null;
+
+    private t(m: MessageLike, values?: Record<string, string | number>): string {
+        return textOf(this.i18n?.() ?? null, m, values);
     }
+
+    /** Human label for a named size (`small` → `Small`) — the dropdown menu row text. */
+    private sizeLabel(v: string | number): string {
+        const opt = TEXT_SIZE_OPTIONS.find((o) => o.value === v);
+        return opt ? this.t(opt.label) : capitalize(String(v));
+    }
+
+    /** Human label for a line style (`dashed` → `Dashed`) — the dropdown menu row text. */
+    private styleLabel(v: string | number): string {
+        const opt = LINE_STYLE_OPTIONS.find((o) => o.value === v);
+        return opt ? this.t(opt.label) : capitalize(String(v));
+    }
+
+    /** One chart bar in ms — timeframe pickers drop the choices at/above it. */
+    private readonly chartBarMs: () => number;
 
     setTheme(theme: VelaTheme): void {
         this.theme = theme;
-        this.settingsDialog.setTheme(theme);
+        this.panel.setTheme(theme);
     }
 
     isOpen(): boolean {
@@ -161,7 +301,33 @@ export class DrawingSettingsPopup {
     /** Whether `node` belongs to this popup — the bar, its host-floated color/menu shells,
      *  or a kit popover (select list / color chip) portaled into the chart host. */
     contains(node: Node | null): boolean {
-        return node != null && (this.isOwnChrome(node) || this.settingsDialog.contains(node));
+        return node != null && (this.isOwnChrome(node) || this.panel.contains(node));
+    }
+
+    /** Open the full settings panel for the drawing the bar is open on. False when there is
+     *  none (no bar, or a multi-selection). */
+    openPanel(): boolean {
+        const cur = this.current;
+        if (!cur) return false;
+        this.hideTip();
+        this.closeColorPopover();
+        this.closeMenu();
+        this.panel.open(cur.drawing, cur.actions, cur.anchor, this.barBox());
+        return true;
+    }
+
+    /** The toolbar's box in host pixels — where the gear that opens the panel sits. */
+    private barBox(): PopupAnchor | null {
+        if (!this.el) return null;
+        const host = this.host.getBoundingClientRect();
+        const r = this.el.getBoundingClientRect();
+        if (r.width === 0 && r.height === 0) return null;
+        return { x: r.left - host.left, y: r.top - host.top, w: r.width, h: r.height };
+    }
+
+    /** The drawings changed under the panel (a drag, an undo) — let it re-read them. */
+    syncPanel(): void {
+        this.panel.sync();
     }
 
     /** Open the quick toolbar for `drawings` (one, or a whole multi-selection), floating clear of
@@ -172,9 +338,13 @@ export class DrawingSettingsPopup {
      *  programmatic close), with the dismissing press when there is one, so the caller can tell a
      *  modifier press (multi-select) from a plain one. */
     open(drawings: readonly Drawing[], anchor: PopupAnchor | null, actions: SettingsActions, onClose?: (e?: PointerEvent) => void): void {
-        this.close();
         const drawing = drawings[0];
+        // Re-opening the bar on the drawing the settings panel edits (a click on it, the end of
+        // a drag) keeps the panel as it is.
+        const keepPanel = this.panel.isOpen() && drawings.length === 1 && drawing != null && this.current?.drawing.id === drawing.id;
+        this.close(keepPanel);
         if (!drawing) return;
+        this.current = drawings.length === 1 ? { drawing, actions, anchor } : null;
         ensureStyles();
         this.onClose = onClose ?? null;
         const t = this.theme;
@@ -210,14 +380,19 @@ export class DrawingSettingsPopup {
 
         // Leading move handle — drag the whole toolbar anywhere on the chart.
         bar.appendChild(this.dragHandle());
+        // The drawing's styles lead the bar: one drawing's look is what a style saves and applies.
+        if (!multi && actions.applyToolSettings) {
+            bar.appendChild(this.stylesButton(actions));
+            bar.appendChild(this.divider());
+        }
 
         if (paths.has('glyph')) {
             const cur = common((d) => (d as unknown as { glyph?: string }).glyph ?? GLYPH_OPTIONS[0]!);
-            bar.appendChild(this.dropdown('Icon', GLYPH_OPTIONS, cur, (g) => glyphIcon(g), (v) => actions.patch({ glyph: v })));
+            bar.appendChild(this.dropdown(this.t(TEXT.icon), GLYPH_OPTIONS, cur, (g) => glyphIcon(g), (v) => actions.patch({ glyph: v })));
         }
         if (paths.has('size')) {
             const sz = common((d) => (d as unknown as { size?: string }).size ?? 'normal');
-            bar.appendChild(this.dropdown('Icon size', STAMP_SIZE_OPTIONS, sz, (s) => stampSizeIcon(s), (v) => actions.patch({ size: v }), { label: sizeLabel }));
+            bar.appendChild(this.dropdown(this.t(TEXT.iconSize), STAMP_SIZE_OPTIONS, sz, (s) => stampSizeIcon(s), (v) => actions.patch({ size: v }), { label: (v) => this.sizeLabel(v) }));
         }
         // Magnifier: the lower-timeframe pick is the tool's one behavior control — it leads the
         // bar (text-only: the label IS the glyph); the inset candles' up/down colors ride along.
@@ -225,21 +400,21 @@ export class DrawingSettingsPopup {
         // series colors (the inset follows the chart series until the user recolors it).
         if (paths.has('magnifier.timeframe') && every((d) => d instanceof Magnifier)) {
             const mag = (d: Drawing): Magnifier => d as Magnifier;
-            const options = this.lowerTimeframeOptions();
+            const options = magnifierTimeframesBelow(this.chartBarMs());
             if (options.length > 0) {
                 bar.appendChild(
-                    this.dropdown('Lower timeframe', options.map((o) => o.value), common((d) => mag(d).magnifier.timeframe), () => '', (v) => actions.patch({ 'magnifier.timeframe': v }), {
-                        label: (v) => magnifierTimeframeLabel(String(v)),
+                    this.dropdown(this.t(TEXT.lowerTimeframe), options.map((o) => o.value), common((d) => mag(d).magnifier.timeframe), () => '', (v) => actions.patch({ 'magnifier.timeframe': v }), {
+                        label: (v) => this.t(magnifierTimeframeLabel(String(v))),
                         labelInTrigger: true,
                     }),
                 );
             }
-            bar.appendChild(swatch('Up candles', BUCKET_ICON, (d) => mag(d).magnifier.upColor || t.upColor, 'magnifier.upColor'));
-            bar.appendChild(swatch('Down candles', BUCKET_ICON, (d) => mag(d).magnifier.downColor || t.downColor, 'magnifier.downColor'));
+            bar.appendChild(swatch(this.t(TEXT.upCandles), BUCKET_ICON, (d) => mag(d).magnifier.upColor || t.upColor, 'magnifier.upColor'));
+            bar.appendChild(swatch(this.t(TEXT.downCandles), BUCKET_ICON, (d) => mag(d).magnifier.downColor || t.downColor, 'magnifier.downColor'));
         }
         // The magnifier's unset border means the theme's contrast ink — the swatch shows that
         // effective color (same idea as effectiveFillColor below), not the generic blue default.
-        if (paths.has('style.lineColor')) bar.appendChild(swatch('Line color', BRUSH_ICON, (d) => d.style.lineColor || (d instanceof Magnifier ? contrastColor(this.theme.background) : DEFAULT_DRAWING_COLOR), 'style.lineColor'));
+        if (paths.has('style.lineColor')) bar.appendChild(swatch(this.t(TEXT.lineColor), BRUSH_ICON, (d) => d.style.lineColor || (d instanceof Magnifier ? contrastColor(this.theme.background) : DEFAULT_DRAWING_COLOR), 'style.lineColor'));
         if (paths.has('style.lineWidth')) {
             // A marker-width field (floor above the hairline ladder, e.g. the
             // highlighter's 4–60) can't live in the 1–4 dropdown — a free numeric
@@ -254,39 +429,38 @@ export class DrawingSettingsPopup {
                 return f?.kind === 'number' && (f.min ?? 1) > 1;
             });
             if (markers && wf?.kind === 'number') {
-                bar.appendChild(this.widthInput('Line width', width, wf.min ?? 1, wf.max ?? 60, wf.step ?? 1, (v) => actions.patch({ 'style.lineWidth': v })));
+                bar.appendChild(this.numberInput(this.t(TEXT.lineWidth), width, wf.min ?? 1, wf.max ?? 60, wf.step ?? 1, (v) => actions.patch({ 'style.lineWidth': v })));
             } else {
-                bar.appendChild(this.dropdown('Line width', [1, 2, 3, 4], width, (w) => lineIcon(w, 'solid'), (v) => actions.patch({ 'style.lineWidth': v }), { label: (v) => `${v}px`, labelInTrigger: true }));
+                bar.appendChild(this.dropdown(this.t(TEXT.lineWidth), [1, 2, 3, 4], width, (w) => lineIcon(w, 'solid'), (v) => actions.patch({ 'style.lineWidth': v }), { label: (v) => `${v}px`, labelInTrigger: true }));
             }
         }
-        if (paths.has('style.lineStyle')) bar.appendChild(this.dropdown('Line style', LINE_STYLE_OPTIONS.map((o) => o.value), common((d) => d.style.lineStyle), (s) => lineIcon(2, s), (v) => actions.patch({ 'style.lineStyle': v }), { label: styleLabel }));
+        if (paths.has('style.lineStyle')) bar.appendChild(this.dropdown(this.t(TEXT.lineStyle), LINE_STYLE_OPTIONS.map((o) => o.value), common((d) => d.style.lineStyle), (s) => lineIcon(2, s), (v) => actions.patch({ 'style.lineStyle': v }), { label: (v) => this.styleLabel(v) }));
         // initialize the Fill swatch to the color actually painted (validity tint / line-color wash /
         // background fallback), not a stale default — same source the renderer fills with.
-        if (paths.has('style.fillColor')) bar.appendChild(swatch('Fill', BUCKET_ICON, (d) => effectiveFillColor(d, this.theme) ?? d.style.fillColor ?? DEFAULT_DRAWING_COLOR, 'style.fillColor'));
-        // Fixed-range VP: all settings live in the gear panel (nothing inline on the quick bar).
-        const isFrvp = paths.has('frvp.rows') && drawing instanceof FixedRangeVolumeProfile;
+        if (paths.has('style.fillColor')) bar.appendChild(swatch(this.t(TEXT.fill), BUCKET_ICON, (d) => effectiveFillColor(d, this.theme) ?? d.style.fillColor ?? DEFAULT_DRAWING_COLOR, 'style.fillColor'));
+        // Fixed-range VP: all settings live in the settings panel (nothing inline on the quick bar).
         // Position tool: zone colors sit on the bar; risk/reward numbers + display toggles live
         // in the gear panel (they drive the loss/size labels).
         const isPosition = paths.has('riskPercent') && every((d) => d instanceof PositionTool);
         if (isPosition) {
             const pos = (d: Drawing): PositionTool => d as PositionTool;
-            bar.appendChild(swatch('Profit zone', BUCKET_ICON, (d) => pos(d).profitColor, 'profitColor'));
-            bar.appendChild(swatch('Loss zone', BUCKET_ICON, (d) => pos(d).lossColor, 'lossColor'));
+            bar.appendChild(swatch(this.t(TEXT.profitZone), BUCKET_ICON, (d) => pos(d).profitColor, 'profitColor'));
+            bar.appendChild(swatch(this.t(TEXT.lossZone), BUCKET_ICON, (d) => pos(d).lossColor, 'lossColor'));
         }
         // Regression channel: per-line color + style, the two area fills, and the R² toggle.
         const regOf = (d: Drawing): RegressionStyle | undefined => (d as unknown as { reg?: RegressionStyle }).reg;
         if (paths.has('reg.midColor') && every((d) => regOf(d) != null)) {
             const reg = (d: Drawing): RegressionStyle => regOf(d)!;
             const styles = LINE_STYLE_OPTIONS.map((o) => o.value);
-            bar.appendChild(swatch('Midline color', BRUSH_ICON, (d) => reg(d).midColor, 'reg.midColor'));
-            bar.appendChild(this.dropdown('Midline style', styles, common((d) => reg(d).midStyle), (s) => lineIcon(2, s), (v) => actions.patch({ 'reg.midStyle': v }), { label: styleLabel }));
-            bar.appendChild(swatch('Upper line color', BRUSH_ICON, (d) => reg(d).upperColor, 'reg.upperColor'));
-            bar.appendChild(this.dropdown('Upper line style', styles, common((d) => reg(d).upperStyle), (s) => lineIcon(2, s), (v) => actions.patch({ 'reg.upperStyle': v }), { label: styleLabel }));
-            bar.appendChild(swatch('Lower line color', BRUSH_ICON, (d) => reg(d).lowerColor, 'reg.lowerColor'));
-            bar.appendChild(this.dropdown('Lower line style', styles, common((d) => reg(d).lowerStyle), (s) => lineIcon(2, s), (v) => actions.patch({ 'reg.lowerStyle': v }), { label: styleLabel }));
-            bar.appendChild(swatch('Upper fill', BUCKET_ICON, (d) => reg(d).upperFill, 'reg.upperFill'));
-            bar.appendChild(swatch('Lower fill', BUCKET_ICON, (d) => reg(d).lowerFill, 'reg.lowerFill'));
-            bar.appendChild(this.toggle('Show R²', R2_ICON, common((d) => reg(d).showR2), (v) => actions.patch({ 'reg.showR2': v })));
+            bar.appendChild(swatch(this.t(TEXT.midlineColor), BRUSH_ICON, (d) => reg(d).midColor, 'reg.midColor'));
+            bar.appendChild(this.dropdown(this.t(TEXT.midlineStyle), styles, common((d) => reg(d).midStyle), (s) => lineIcon(2, s), (v) => actions.patch({ 'reg.midStyle': v }), { label: (v) => this.styleLabel(v) }));
+            bar.appendChild(swatch(this.t(TEXT.upperLineColor), BRUSH_ICON, (d) => reg(d).upperColor, 'reg.upperColor'));
+            bar.appendChild(this.dropdown(this.t(TEXT.upperLineStyle), styles, common((d) => reg(d).upperStyle), (s) => lineIcon(2, s), (v) => actions.patch({ 'reg.upperStyle': v }), { label: (v) => this.styleLabel(v) }));
+            bar.appendChild(swatch(this.t(TEXT.lowerLineColor), BRUSH_ICON, (d) => reg(d).lowerColor, 'reg.lowerColor'));
+            bar.appendChild(this.dropdown(this.t(TEXT.lowerLineStyle), styles, common((d) => reg(d).lowerStyle), (s) => lineIcon(2, s), (v) => actions.patch({ 'reg.lowerStyle': v }), { label: (v) => this.styleLabel(v) }));
+            bar.appendChild(swatch(this.t(TEXT.upperFill), BUCKET_ICON, (d) => reg(d).upperFill, 'reg.upperFill'));
+            bar.appendChild(swatch(this.t(TEXT.lowerFill), BUCKET_ICON, (d) => reg(d).lowerFill, 'reg.lowerFill'));
+            bar.appendChild(this.toggle(this.t(TEXT.showRSquared), R2_ICON, common((d) => reg(d).showR2), (v) => actions.patch({ 'reg.showR2': v })));
         }
         // Anchored VWAP: midline color + style, band σ-multiplier, the two band-line colors, and the fill.
         const vwapOf = (d: Drawing): VwapStyle | undefined => (d as unknown as { vwap?: VwapStyle }).vwap;
@@ -294,23 +468,23 @@ export class DrawingSettingsPopup {
             const vwap = (d: Drawing): VwapStyle => vwapOf(d)!;
             const styles = LINE_STYLE_OPTIONS.map((o) => o.value);
             const MULTS = [0.5, 1, 1.5, 2, 2.5, 3, 4, 5];
-            bar.appendChild(swatch('VWAP color', BRUSH_ICON, (d) => vwap(d).midColor, 'vwap.midColor'));
-            bar.appendChild(this.dropdown('VWAP style', styles, common((d) => vwap(d).midStyle), (s) => lineIcon(2, s), (v) => actions.patch({ 'vwap.midStyle': v }), { label: styleLabel }));
+            bar.appendChild(swatch(this.t(TEXT.vwapColor), BRUSH_ICON, (d) => vwap(d).midColor, 'vwap.midColor'));
+            bar.appendChild(this.dropdown(this.t(TEXT.vwapStyle), styles, common((d) => vwap(d).midStyle), (s) => lineIcon(2, s), (v) => actions.patch({ 'vwap.midStyle': v }), { label: (v) => this.styleLabel(v) }));
             bar.appendChild(
-                this.dropdown('Band multiplier', MULTS, common((d) => vwap(d).multiplier), () => BANDS_ICON, (v) => actions.patch({ 'vwap.multiplier': v }), {
+                this.dropdown(this.t(TEXT.bandMultiplier), MULTS, common((d) => vwap(d).multiplier), () => BANDS_ICON, (v) => actions.patch({ 'vwap.multiplier': v }), {
                     label: (v) => `${v}σ`,
                     labelInTrigger: true,
                 }),
             );
-            bar.appendChild(swatch('Upper band color', BRUSH_ICON, (d) => vwap(d).upperColor, 'vwap.upperColor'));
-            bar.appendChild(swatch('Lower band color', BRUSH_ICON, (d) => vwap(d).lowerColor, 'vwap.lowerColor'));
-            bar.appendChild(swatch('Band fill', BUCKET_ICON, (d) => vwap(d).bandFill, 'vwap.bandFill'));
+            bar.appendChild(swatch(this.t(TEXT.upperBandColor), BRUSH_ICON, (d) => vwap(d).upperColor, 'vwap.upperColor'));
+            bar.appendChild(swatch(this.t(TEXT.lowerBandColor), BRUSH_ICON, (d) => vwap(d).lowerColor, 'vwap.lowerColor'));
+            bar.appendChild(swatch(this.t(TEXT.bandFill), BUCKET_ICON, (d) => vwap(d).bandFill, 'vwap.bandFill'));
         }
         // Dedekind tessellation: max circle curvature (tessellation density).
         if (paths.has('maxCurvature')) {
             const cur = common((d) => (d as unknown as { maxCurvature?: number }).maxCurvature ?? 24);
             bar.appendChild(
-                this.dropdown('Max curvature', DEDEKIND_CURVATURE_OPTIONS, cur, () => DEDEKIND_ICON, (v) => actions.patch({ maxCurvature: v }), {
+                this.dropdown(this.t(TEXT.maxCurvature), DEDEKIND_CURVATURE_OPTIONS, cur, () => DEDEKIND_ICON, (v) => actions.patch({ maxCurvature: v }), {
                     label: (v) => `n=${v}`,
                     labelInTrigger: true,
                 }),
@@ -320,7 +494,7 @@ export class DrawingSettingsPopup {
         if (paths.has('mach')) {
             const cur = common((d) => (d as unknown as { mach?: number }).mach ?? 2);
             bar.appendChild(
-                this.dropdown('Mach number', MACH_NUMBER_OPTIONS, cur, () => SUPERSONIC_ICON, (v) => actions.patch({ mach: v }), {
+                this.dropdown(this.t(TEXT.machNumber), MACH_NUMBER_OPTIONS, cur, () => SUPERSONIC_ICON, (v) => actions.patch({ mach: v }), {
                     label: (v) => `M=${v}`,
                     labelInTrigger: true,
                 }),
@@ -329,7 +503,7 @@ export class DrawingSettingsPopup {
         if (paths.has('waveCount')) {
             const cur = common((d) => (d as unknown as { waveCount?: number }).waveCount ?? 6);
             bar.appendChild(
-                this.dropdown('Waves', MACH_WAVE_COUNT_OPTIONS, cur, () => SONIC_ICON, (v) => actions.patch({ waveCount: v }), {
+                this.dropdown(this.t(TEXT.waves), MACH_WAVE_COUNT_OPTIONS, cur, () => SONIC_ICON, (v) => actions.patch({ waveCount: v }), {
                     label: (v) => `${v}`,
                     labelInTrigger: true,
                 }),
@@ -337,36 +511,53 @@ export class DrawingSettingsPopup {
         }
         // Range toggles + computed-label text styling (drawings whose label is computed, not typed).
         const flags = (d: Drawing): { showPrice?: boolean; showDate?: boolean } => d as unknown as { showPrice?: boolean; showDate?: boolean };
-        if (paths.has('showPrice')) bar.appendChild(this.toggle('Show price', PRICE_DELTA_ICON, common((d) => flags(d).showPrice !== false), (v) => actions.patch({ showPrice: v })));
-        if (paths.has('showDate')) bar.appendChild(this.toggle('Show date', DATE_DELTA_ICON, common((d) => flags(d).showDate !== false), (v) => actions.patch({ showDate: v })));
-        if (paths.has('text.color') && textOnBar) bar.appendChild(swatch('Text color', TYPE_ICON, (d) => d.text?.color || t.textColor, 'text.color'));
-        if (paths.has('text.size') && textOnBar) bar.appendChild(this.dropdown('Text size', TEXT_SIZE_OPTIONS.map((o) => o.value), common((d) => d.text?.size ?? 'normal'), (s) => labelSizeIcon(s), (v) => actions.patch({ 'text.size': v }), { label: sizeLabel }));
+        if (paths.has('showPrice')) bar.appendChild(this.toggle(this.t(TEXT.showPrice), PRICE_DELTA_ICON, common((d) => flags(d).showPrice !== false), (v) => actions.patch({ showPrice: v })));
+        if (paths.has('showDate')) bar.appendChild(this.toggle(this.t(TEXT.showDate), DATE_DELTA_ICON, common((d) => flags(d).showDate !== false), (v) => actions.patch({ showDate: v })));
+        if (paths.has('text.color') && textOnBar) bar.appendChild(swatch(this.t(TEXT.textColor), TYPE_ICON, (d) => d.text?.color || t.textColor, 'text.color'));
+        if (paths.has('text.size') && textOnBar) bar.appendChild(this.dropdown(this.t(TEXT.textSize), TEXT_SIZE_OPTIONS.map((o) => o.value), common((d) => d.text?.size ?? 'normal'), (s) => labelSizeIcon(s), (v) => actions.patch({ 'text.size': v }), { label: (v) => this.sizeLabel(v) }));
         // Bold/italic live under the text field; a computed label has no field (nor does a
         // multi-selection), so they go on the bar.
         const textField = !multi && paths.has('text.value');
-        if (paths.has('text.bold') && !textField) bar.appendChild(this.toggle('Bold', BOLD_ICON, common((d) => !!d.text?.bold), (v) => actions.patch({ 'text.bold': v })));
-        if (paths.has('text.italic') && !textField) bar.appendChild(this.toggle('Italic', ITALIC_ICON, common((d) => !!d.text?.italic), (v) => actions.patch({ 'text.italic': v })));
-        if (textField) bar.appendChild(this.iconBtn('Text', TYPE_ICON, () => this.toggleTextPanel(drawing, actions, !textOnBar)));
-        const editableLevels = drawing.editableLevels();
-        if (editableLevels && every((d) => d.editableLevels() != null && !(d instanceof MachFigure))) {
-            const fib = (d: Drawing): { numbersSize?: string; labelsSize?: string } => d as unknown as { numbersSize?: string; labelsSize?: string };
+        if (paths.has('text.bold') && !textField) bar.appendChild(this.toggle(this.t(TEXT.bold), BOLD_ICON, common((d) => !!d.text?.bold), (v) => actions.patch({ 'text.bold': v })));
+        if (paths.has('text.italic') && !textField) bar.appendChild(this.toggle(this.t(TEXT.italic), ITALIC_ICON, common((d) => !!d.text?.italic), (v) => actions.patch({ 'text.italic': v })));
+        if (textField) bar.appendChild(this.iconBtn(this.t(TEXT.text), TYPE_ICON, () => this.toggleTextPanel(drawing, actions, !textOnBar)));
+        // The two level-text sizes are the fib family's own fields: another levelled tool (a
+        // Mach figure, one registered from outside) has none to patch.
+        if (every((d) => d instanceof FibRatios)) {
+            const fib = (d: Drawing): FibRatios => d as FibRatios;
             const sizes = TEXT_SIZE_OPTIONS.map((o) => o.value);
-            bar.appendChild(this.dropdown('Numbers size', sizes, common((d) => fib(d).numbersSize ?? 'small'), (s) => numbersSizeIcon(s), (v) => actions.patch({ numbersSize: v }), { label: sizeLabel }));
-            bar.appendChild(this.dropdown('Label size', sizes, common((d) => fib(d).labelsSize ?? 'normal'), (s) => labelSizeIcon(s), (v) => actions.patch({ labelsSize: v }), { label: sizeLabel }));
+            bar.appendChild(this.dropdown(this.t(TEXT.numbersSize), sizes, common((d) => fib(d).numbersSize ?? 'small'), (s) => numbersSizeIcon(s), (v) => actions.patch({ numbersSize: v }), { label: (v) => this.sizeLabel(v) }));
+            bar.appendChild(this.dropdown(this.t(TEXT.labelSize), sizes, common((d) => fib(d).labelsSize ?? 'normal'), (s) => labelSizeIcon(s), (v) => actions.patch({ labelsSize: v }), { label: (v) => this.sizeLabel(v) }));
+        }
+        // A tool's own fields that ask for a place on the bar, after the bar's own controls.
+        for (const f of schema.fields) {
+            if (!f.quick || !paths.has(f.path) || BAR_PATHS.has(f.path)) continue;
+            const control = this.quickControl(f, drawings, actions);
+            if (!control) continue;
+            control.dataset.quick = f.path;
+            bar.appendChild(control);
         }
 
-        // Trailing group: settings wheel (when the tool has one) sits just left of the lock,
-        // and a kebab overflow (z-order + reset) sits just right of delete. The gear panels edit
-        // one drawing's own data (levels, sizing, profile rows) — they stay off a multi-selection.
+        // Trailing group: the settings wheel sits just left of the lock, and a kebab overflow
+        // (z-order + reset) sits just right of delete. The settings panel edits one drawing (its
+        // points, levels, sizing) — it stays off a multi-selection.
         bar.appendChild(this.divider());
-        if (!multi && isFrvp) bar.appendChild(this.iconBtn('Settings', GEAR_ICON, () => this.settingsDialog.open(drawing, actions, 'frvp')));
-        if (!multi && isPosition) bar.appendChild(this.iconBtn('Position size', GEAR_ICON, () => this.settingsDialog.open(drawing, actions, 'position')));
-        if (!multi && editableLevels) bar.appendChild(this.iconBtn('Levels', GEAR_ICON, () => this.settingsDialog.open(drawing, actions, 'levels')));
-        bar.appendChild(this.toggle('Lock', LOCK_ICON, common((d) => d.locked), (v) => actions.setLocked(v), UNLOCK_ICON));
-        const del = this.iconBtn('Delete', TRASH_ICON, () => actions.remove());
+        // Host-contributed actions act on one drawing: they lead the trailing group, before the wheel.
+        if (!multi) {
+            for (const extra of actions.extras?.() ?? []) {
+                if (!extra.toolbar) continue;
+                const b = this.iconBtn(extra.label, icon(extra.icon), () => extra.run());
+                b.setAttribute('aria-label', extra.label);
+                b.dataset.drawingAction = extra.id;
+                bar.appendChild(b);
+            }
+        }
+        if (!multi) bar.appendChild(this.iconBtn(this.t(TEXT.settings), GEAR_ICON, () => this.openPanel()));
+        bar.appendChild(this.toggle(this.t(TEXT.lock), LOCK_ICON, common((d) => d.locked), (v) => actions.setLocked(v), UNLOCK_ICON));
+        const del = this.iconBtn(this.t(TEXT.delete), TRASH_ICON, () => actions.remove());
         del.style.color = 'var(--vela-danger)';
         bar.appendChild(del);
-        bar.appendChild(this.kebabButton(actions));
+        bar.appendChild(this.kebabButton(actions, multi));
 
         el.append(bar);
         this.host.appendChild(el);
@@ -384,16 +575,18 @@ export class DrawingSettingsPopup {
         setTimeout(() => document.addEventListener('pointerdown', this.onOutside), 0);
     }
 
-    close(): void {
+    close(keepPanel = false): void {
         document.removeEventListener('pointerdown', this.onOutside);
         this.closeColorPopover();
         this.closeMenu();
         this.hideTip();
-        this.settingsDialog.close();
+        if (!keepPanel) this.panel.close();
+        disposeWithin(this.el);
         this.el?.remove();
         this.el = null;
         this.textPanel = null;
         this.onClose = null;
+        this.current = null;
     }
 
     destroy(): void {
@@ -402,9 +595,12 @@ export class DrawingSettingsPopup {
 
     private readonly onOutside = (e: Event): void => {
         const node = e.target as Node;
-        if (this.settingsDialog.isOpen()) {
-            if (this.settingsDialog.contains(node) || this.isOwnChrome(node)) return;
-            this.settingsDialog.close();
+        if (this.panel.isOpen()) {
+            if (this.panel.contains(node) || this.isOwnChrome(node)) return;
+            // A press on the chart is the chart's: dragging the drawing keeps the panel open,
+            // while picking another drawing or the empty plot ends the edit through the selection.
+            if (this.host.contains(node)) return;
+            this.panel.close();
             return;
         }
         if (this.isOwnChrome(node)) return;
@@ -426,12 +622,14 @@ export class DrawingSettingsPopup {
      *  under it, plus color and size when those aren't already on the bar. */
     private toggleTextPanel(drawing: Drawing, actions: SettingsActions, withColorAndSize: boolean): void {
         if (this.textPanel) {
+            disposeWithin(this.textPanel);
             this.textPanel.remove();
             this.textPanel = null;
             this.reposition();
             return;
         }
-        const text = drawing.text;
+        // `drawing` is the instance the toolbar opened on; every edit since has replaced it.
+        const text = (actions.resolve() ?? drawing).text;
         // Textarea on top; format controls sit in a footer row so they never cover typed text.
         const panel = document.createElement('div');
         panel.style.cssText = `padding:6px;border-top:1px solid var(--vela-border);display:flex;flex-direction:column;gap:4px;`;
@@ -441,7 +639,7 @@ export class DrawingSettingsPopup {
             size: 'sm',
             autoGrow: true,
             maxLines: 4,
-            placeholder: 'Label…',
+            placeholder: this.t(TEXT.label),
             onChange: (v) => {
                 actions.patch({ 'text.value': v });
                 this.reposition();
@@ -467,13 +665,13 @@ export class DrawingSettingsPopup {
         if (withColorAndSize) {
             // text color defaults to the ACTUAL rendered color (theme text color when unset)
             tools.append(
-                this.colorButton('Text color', TYPE_ICON, text?.color || this.theme.textColor, (v) => actions.patch({ 'text.color': v }), 14),
-                this.dropdown('Text size', TEXT_SIZE_OPTIONS.map((o) => o.value), text?.size ?? 'normal', (s) => sizeIcon(s), (v) => actions.patch({ 'text.size': v }), { label: sizeLabel }),
+                this.colorButton(this.t(TEXT.textColor), TYPE_ICON, text?.color || this.theme.textColor, (v) => actions.patch({ 'text.color': v }), 14),
+                this.dropdown(this.t(TEXT.textSize), TEXT_SIZE_OPTIONS.map((o) => o.value), text?.size ?? 'normal', (s) => sizeIcon(s), (v) => actions.patch({ 'text.size': v }), { label: (v) => this.sizeLabel(v) }),
             );
         }
         tools.append(
-            this.toggle('Bold', BOLD_ICON, !!text?.bold, (v) => actions.patch({ 'text.bold': v })),
-            this.toggle('Italic', ITALIC_ICON, !!text?.italic, (v) => actions.patch({ 'text.italic': v })),
+            this.toggle(this.t(TEXT.bold), BOLD_ICON, !!text?.bold, (v) => actions.patch({ 'text.bold': v })),
+            this.toggle(this.t(TEXT.italic), ITALIC_ICON, !!text?.italic, (v) => actions.patch({ 'text.italic': v })),
         );
 
         panel.append(ta.el, tools);
@@ -586,9 +784,75 @@ export class DrawingSettingsPopup {
         return b;
     }
 
-    /** The trailing kebab overflow — duplicate, z-order actions, reset settings. */
-    private kebabButton(actions: SettingsActions): HTMLButtonElement {
-        const b = this.base('More');
+    /** The bar's styles button: the looks saved for the drawing's tool, saving its current look
+     *  and going back to the tool's defaults. A pick rebuilds the bar so its controls show the
+     *  new look, where the bar stands. */
+    private stylesButton(actions: SettingsActions): HTMLButtonElement {
+        const b = this.base(this.t(STYLE_MENU_TEXT.styles));
+        b.innerHTML = sized(BOOKMARK_ICON);
+        b.dataset.styles = '';
+        b.setAttribute('aria-label', this.t(STYLE_MENU_TEXT.styles));
+        b.setAttribute('aria-haspopup', 'menu');
+        b.setAttribute('aria-expanded', 'false');
+        b.addEventListener('pointerdown', (e) => e.stopPropagation());
+        b.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (this.menuOwner === b) {
+                this.closeMenu();
+                return;
+            }
+            this.closeMenu();
+            this.hideTip();
+            const drawing = actions.resolve();
+            const bar = this.el;
+            if (!drawing || !bar) return;
+            // Where the bar stands now: a pick keeps it there, even if it was dragged.
+            const at = { left: bar.style.left, top: bar.style.top };
+            const pop = openStyleMenu(b, {
+                host: this.host,
+                theme: this.theme,
+                t: (m, values) => this.t(m, values),
+                live: () => actions.resolve() ?? drawing,
+                actions,
+                align: 'start',
+                focusFirst: e.detail === 0,
+                onApplied: (restoreFocus) => this.rebuildInPlace(bar, at, restoreFocus),
+                onSavedChange: () => this.panel.sync(),
+                onClose: () => {
+                    if (this.menuPop === pop) {
+                        this.menuPop = null;
+                        this.menuOwner = null;
+                    }
+                },
+            });
+            this.menuPop = pop;
+            this.menuOwner = b;
+        });
+        return b;
+    }
+
+    /** After a style change, show the bar for the drawing as it is now at `at`, where `was` stood:
+     *  rebuilt so its controls show the new look, unless the change already rebuilt it (a reset
+     *  reopens the bar). The keyboard stays on the styles button. */
+    private rebuildInPlace(was: HTMLElement, at: { left: string; top: string }, restoreFocus: boolean): void {
+        const cur = this.current;
+        const drawing = cur?.actions.resolve();
+        if (!cur || !drawing) return;
+        const focused = restoreFocus || was.contains(document.activeElement);
+        if (this.el === was) this.open([drawing], cur.anchor, cur.actions, this.onClose ?? undefined);
+        const el = this.el;
+        if (!el) return;
+        el.style.left = at.left;
+        el.style.top = at.top;
+        this.reposition();
+        if (focused) el.querySelector<HTMLElement>('[data-styles]')?.focus();
+    }
+
+    /** The trailing kebab overflow — duplicate, z-order actions, reset settings, then the
+     *  host-contributed menu actions. Those act on one drawing, so a multi-selection has
+     *  none, and they are read each time the menu opens. */
+    private kebabButton(actions: SettingsActions, multi: boolean): HTMLButtonElement {
+        const b = this.base(this.t(TEXT.more));
         b.innerHTML = sized(KEBAB_ICON);
         // Stop the trigger's own pointerdown from reaching `el` (which would pre-close the menu),
         // so a re-click can toggle it shut in the click handler below.
@@ -600,10 +864,13 @@ export class DrawingSettingsPopup {
                 return;
             }
             this.openActionMenu(b, [
-                { icon: CLONE_ICON, label: 'Duplicate', onClick: () => actions.duplicate() },
-                { icon: FRONT_ICON, label: 'Bring to front', onClick: () => actions.reorder('front') },
-                { icon: BACK_ICON, label: 'Send to back', onClick: () => actions.reorder('back') },
-                { icon: RESET_ICON, label: 'Reset settings', onClick: () => actions.resetSettings() },
+                { icon: CLONE_ICON, label: this.t(TEXT.duplicate), onClick: () => actions.duplicate() },
+                { icon: FRONT_ICON, label: this.t(TEXT.bringToFront), onClick: () => actions.reorder('front') },
+                { icon: BACK_ICON, label: this.t(TEXT.sendToBack), onClick: () => actions.reorder('back') },
+                { icon: RESET_ICON, label: this.t(TEXT.resetSettings), onClick: () => actions.resetSettings() },
+                ...(multi ? [] : (actions.extras?.() ?? []))
+                    .filter((extra) => extra.menu)
+                    .map((extra) => ({ icon: icon(extra.icon), label: extra.label, action: extra.id, onClick: () => extra.run() })),
             ]);
         });
         return b;
@@ -618,15 +885,17 @@ export class DrawingSettingsPopup {
             host: this.host,
             theme: t,
             position: 'absolute',
-            boundary: this.host,
+            collisionBoundary: this.host,
             boundaryInset: 4,
             viewportInset: 0,
-            gap: 6,
+            sideOffset: 6,
             align: opts.align ?? 'start',
             zIndex: opts.zIndex,
             onClose: () => {
                 if (this.menuPop === pop) { this.menuPop = null; this.menuOwner = null; }
                 if (this.colorPop === pop) { this.colorPop = null; this.colorOwner = null; }
+                // A fresh popover per open: closing discards it.
+                disposeWithin(pop.el);
                 opts.onClose?.();
             },
         });
@@ -656,7 +925,7 @@ export class DrawingSettingsPopup {
     openMagnifierTimeframeMenu(rect: { x: number; y: number; w: number; h: number }, current: string, onPick: (value: string) => void): void {
         ensureStyles();
         closeOpenPopovers();
-        const options = this.lowerTimeframeOptions();
+        const options = magnifierTimeframesBelow(this.chartBarMs());
         const anchor = document.createElement('div');
         anchor.style.cssText = `position:absolute;left:${rect.x}px;top:${rect.y}px;width:${rect.w}px;height:${rect.h}px;pointer-events:none;`;
         this.host.appendChild(anchor);
@@ -670,7 +939,7 @@ export class DrawingSettingsPopup {
                     // presenting an empty (or lying) list.
                     const note = document.createElement('div');
                     note.style.cssText = 'padding:6px 10px;opacity:0.65;white-space:nowrap;';
-                    note.textContent = 'No lower timeframe available';
+                    note.textContent = this.t(TEXT.noLowerTimeframeAvailable);
                     menu.appendChild(note);
                     return;
                 }
@@ -680,7 +949,7 @@ export class DrawingSettingsPopup {
                     item.className = 'vela-dpop-item';
                     item.dataset.active = o.value === current ? '1' : '0';
                     item.style.cssText = 'display:flex;align-items:center;min-width:88px;padding:5px 10px;border:none;border-radius:5px;color:inherit;cursor:pointer;text-align:left;font:inherit;font-variant-numeric:tabular-nums;';
-                    item.textContent = o.label;
+                    item.textContent = this.t(o.label);
                     item.addEventListener('click', (e) => {
                         e.stopPropagation();
                         pop.hide();
@@ -693,8 +962,9 @@ export class DrawingSettingsPopup {
         this.menuOwner = anchor;
     }
 
-    /** A floating list of one-shot actions (icon + label rows) opened by the kebab. */
-    private openActionMenu(anchor: HTMLElement, rows: readonly { icon: string; label: string; onClick: () => void }[]): void {
+    /** A floating list of one-shot actions (icon + label rows) opened by the kebab. `action`
+     *  is the id of a host-contributed row. */
+    private openActionMenu(anchor: HTMLElement, rows: readonly { icon: string; label: string; action?: string; onClick: () => void }[]): void {
         this.menuPop = this.hostFloat(anchor, {
             align: 'end',
             zIndex: 26,
@@ -705,6 +975,7 @@ export class DrawingSettingsPopup {
                     item.type = 'button';
                     item.className = 'vela-dpop-item';
                     item.style.cssText = 'display:flex;align-items:center;gap:9px;min-width:150px;padding:6px 9px;border:none;border-radius:5px;color:inherit;cursor:pointer;text-align:left;font:inherit;';
+                    if (row.action) item.dataset.drawingAction = row.action;
                     const ic = document.createElement('span');
                     ic.style.cssText = 'display:flex;flex:none;width:20px;justify-content:center;';
                     ic.innerHTML = sized(row.icon, 18);
@@ -780,16 +1051,72 @@ export class DrawingSettingsPopup {
         return b;
     }
 
-    /** An inline numeric width field for tools whose stroke range outgrows the 1–4px
-     *  ladder — the value is clamped to the schema's declared min/max on commit. A mixed
-     *  value shows an empty field with a dash until a number is typed for all. */
-    private widthInput(tip: string, value: number | Mixed, min: number, max: number, step: number, onChange: (v: number) => void): HTMLElement {
+    /** The bar control of a schema field marked `quick`, by its kind. Null for a kind the bar
+     *  has no compact control for: a text field needs room to type in, and a read-only row
+     *  is not a setting. */
+    private quickControl(f: SettingsField, drawings: readonly Drawing[], actions: SettingsActions): HTMLElement | null {
+        const tip = this.t(f.label);
+        const set = (v: unknown): void => actions.patch({ [f.path]: v });
+        const read = (d: Drawing): unknown => readPath(d, f.path);
+        switch (f.kind) {
+            case 'color': {
+                const color = (d: Drawing): string => (read(d) as string | undefined) || (f.fallback ? (readPath(d, f.fallback) as string | undefined) : undefined) || DEFAULT_DRAWING_COLOR;
+                return this.colorButton(tip, BRUSH_ICON, commonValue(drawings, color), set, undefined, distinctValues(drawings, color));
+            }
+            case 'boolean':
+                return this.labelToggle(tip, commonValue(drawings, (d) => read(d) !== false && read(d) != null), set);
+            case 'lineStyle':
+                return this.dropdown(tip, LINE_STYLE_OPTIONS.map((o) => o.value), commonValue(drawings, (d) => String(read(d) ?? 'solid')), (s) => lineIcon(2, s), set, { label: (v) => this.styleLabel(v) });
+            case 'select': {
+                const options = f.options ?? [];
+                if (options.length === 0) return null;
+                const label = (v: string | number): string => {
+                    const opt = options.find((o) => o.value === v);
+                    return opt ? this.t(opt.label) : String(v);
+                };
+                return this.dropdown(tip, options.map((o) => o.value), commonValue(drawings, (d) => String(read(d) ?? options[0]!.value)), () => '', set, { label, labelInTrigger: true });
+            }
+            case 'number':
+            case 'opacity':
+                return this.numberInput(tip, commonValue(drawings, (d) => Number(read(d) ?? 0)), f.min, f.max, f.step ?? 1, set);
+            default:
+                return null;
+        }
+    }
+
+    /** An on/off button that reads as its label: a tool's own flag has no glyph to show.
+     *  Mixed reads half-lit, and the first click turns it on for every drawing. */
+    private labelToggle(label: string, active: boolean | Mixed, onChange: (v: boolean) => void): HTMLButtonElement {
+        const b = this.base(label);
+        b.style.width = 'auto';
+        b.style.padding = '0 8px';
+        b.style.whiteSpace = 'nowrap';
+        b.textContent = label;
+        let on = active;
+        const paint = (): void => {
+            b.dataset.active = on === MIXED ? 'mixed' : on ? '1' : '0';
+            b.setAttribute('aria-pressed', on === MIXED ? 'mixed' : String(on));
+        };
+        paint();
+        b.addEventListener('click', () => {
+            on = on === MIXED ? true : !on;
+            paint();
+            onChange(on);
+        });
+        return b;
+    }
+
+    /** An inline numeric field: a stroke width that outgrows the 1–4px ladder, or a tool's
+     *  own number. The value is clamped to the declared min/max on commit. A mixed value
+     *  shows an empty field with a dash until a number is typed for all. */
+    private numberInput(tip: string, value: number | Mixed, min: number | undefined, max: number | undefined, step: number, onChange: (v: number) => void): HTMLElement {
         const ni = new NumberInput({
-            value: value === MIXED ? min : value,
+            i18n: this.i18n?.() ?? null,
+            value: value === MIXED ? (min ?? 0) : value,
             min,
             max,
             step,
-            integer: step >= 1,
+            integer: step >= 1 && Number.isInteger(step),
             size: 'sm',
             fill: false,
             compact: true,
@@ -976,7 +1303,7 @@ export class DrawingSettingsPopup {
                     const row = document.createElement('div');
                     row.style.cssText = 'display:flex;align-items:center;gap:6px;padding-bottom:9px;border-bottom:1px solid var(--vela-border);';
                     const lbl = document.createElement('span');
-                    lbl.textContent = 'In use';
+                    lbl.textContent = this.t(TEXT.inUse);
                     lbl.style.cssText = 'font:var(--vela-font-size-sm) inherit;opacity:0.7;margin-right:2px;';
                     row.appendChild(lbl);
                     for (const c of used) {
@@ -993,7 +1320,7 @@ export class DrawingSettingsPopup {
                     }
                     el.appendChild(row);
                 }
-                el.appendChild(buildColorPicker(color, t, onChange));
+                el.appendChild(buildColorPicker(color, t, onChange, { i18n: this.i18n?.() ?? null }));
             },
         });
         this.colorOwner = anchor;
@@ -1030,6 +1357,7 @@ const KEBAB_ICON = icon('kebab');
 const CLONE_ICON = icon('clone');
 const RESET_ICON = icon('reset');
 const GEAR_ICON = icon('gear');
+const BOOKMARK_ICON = icon('bookmark');
 const CHEVRON_ICON = icon('chevron-down');
 const R2_ICON = icon('r-squared');
 const BANDS_ICON = icon('bands');
@@ -1095,15 +1423,6 @@ function capitalize(s: string): string {
     return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
-/** Human label for a named size (`small` → `Small`) — the dropdown menu row text. */
-function sizeLabel(v: string | number): string {
-    return TEXT_SIZE_OPTIONS.find((o) => o.value === v)?.label ?? capitalize(String(v));
-}
-
-/** Human label for a line style (`dashed` → `Dashed`) — the dropdown menu row text. */
-function styleLabel(v: string | number): string {
-    return LINE_STYLE_OPTIONS.find((o) => o.value === v)?.label ?? capitalize(String(v));
-}
 
 /** Make an inline SVG fill the icon slot (default {@link ICON}px). */
 function sized(svg: string, size: number = ICON): string {

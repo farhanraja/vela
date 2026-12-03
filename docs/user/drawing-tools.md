@@ -1,8 +1,8 @@
 # Drawing tools
 
-Vela™ ships an interactive **drawing-tools** layer: a docked toolbar and ~67 on-chart
+Vela™ ships an interactive **drawing-tools** layer: a docked toolbar and 79 on-chart
 tools — trend lines, channels, Fibonacci, harmonic patterns, annotations, and more — that a user
-draws, edits, and keeps on the chart. Drawings are anchored in **data space** (time + price), so
+draws, edits, and keeps on the chart. An app can add [tools of its own](#custom-tools). Drawings are anchored in **data space** (time + price), so
 they stay locked to the bars across pan, zoom, timeframe changes, and reload — the same durability
 a scripting engine's own drawing output gets.
 
@@ -69,11 +69,40 @@ the magnet so the locked angle is kept exactly.
 
 Select a drawing (click it) to show its **handles** and a compact **quick-settings popup** floating
 beside it. The popup is built from each tool's own schema, so it shows only the controls that tool
-supports — line color/width/style, fill, text, and (for Fibonacci tools) a **gear** panel to
-enable/recolor/label each level. The popup also locks and deletes the drawing, and its overflow
-menu (the `⋮` button) duplicates it in place, reorders it (bring-to-front / send-to-back), or
-resets its settings. A duplicate lands exactly on its source and becomes the selection, ready to
-drag away.
+supports — line color/width/style, fill and text. The popup also locks and deletes the drawing, and
+its overflow menu (the `⋮` button) duplicates it in place, reorders it (bring-to-front /
+send-to-back), or resets its settings. A duplicate lands exactly on its source and becomes the
+selection, ready to drag away. An app built on Vela can add its own buttons to the popup and
+to the settings panel — an alert on the line, for example — and its own rows to the overflow
+menu and to the chart's right-click menu over a drawing (see `registerDrawingAction` in the
+[plugin SDK](../contributing/plugin-sdk.md#drawing-actions--registerdrawingaction)).
+
+**The settings panel.** The popup's **gear**, or a double-click on the drawing, opens the full
+settings panel, laid out the same way for every tool:
+
+- **The look** — line color, width and dash, fill, arrowheads and, on a trend line, whether it
+  extends past either point to the chart's edge.
+- **The tool's own options** — a Fib's levels, a position's sizing, a volume profile's rows, a
+  regression channel's lines, and so on. Levelled tools list every level in a two-column grid
+  (on/off, ratio, color), including the ones that are off.
+- **Label** — the words, their styling and, on line tools, where they sit along the line and on
+  which side. Placement options appear only once the label has words.
+- **Points** — each anchor's price, editable, and its time in the chart's time zone. On a
+  daily or coarser chart the point shows its bar's date, the same in every time zone.
+- **Show on** — every timeframe, intraday only, 1H and up, or a custom set. The timeframe list
+  appears only for a custom set, and a dot marks the chart's own timeframe. A drawing limited to
+  other timeframes is neither painted nor clickable on this chart.
+
+Sections fold to a one-line summary and reopen as you left them. Edits are live; **Cancel** (or
+Escape) puts the drawing back as it was when the panel opened, points and timeframes included.
+The panel leaves the chart usable: you can still drag the drawing's points while it is open.
+
+**Styles.** The bookmark button at the start of a selected drawing's toolbar, and the style
+menu in the panel's header, list the styles you saved for the tool, by name. **Save as style…**
+saves the drawing's current look under a name, and the × beside a style (or **Delete** on a
+focused one) deletes it. Hover a style
+to preview it on the drawing and click it to apply it. **Reset to default** returns the drawing to
+the tool's factory look. The button is hidden while several drawings are selected.
 
 **Text is typed on the chart.** Placing a text annotation opens a blinking caret at the click point
 next to an `Enter Text` placeholder, framed by a thin gray box that marks the text as being edited,
@@ -195,9 +224,11 @@ drawings among themselves, and the tree keeps them in one block above the series
 
 ## Tool catalogue
 
-**67 tools across 9 groups.** The **Type key** is the string you pass to
+**79 built-in tools across 10 groups.** The **Type key** is the string you pass to
 `chart.drawings.setTool('…')` or [`chart.drawings.add('…')`](#driving-drawings-from-code). Eraser,
 Magnet, Measure, and Stay in drawing mode are toolbar *modes*, not placeable types, so they have no key.
+The toolbar gathers these groups under seven buttons: Lines, Fibonacci, Patterns, Measurements,
+Shapes, Text and Icons.
 
 ### Lines
 
@@ -220,6 +251,7 @@ Magnet, Measure, and Stay in drawing mode are toolbar *modes*, not placeable typ
 | Parallel Channel | `parallelchannel` | A baseline plus a parallel line offset by a third point; optional fill. |
 | Disjoint Channel | `disjointchannel` | Two independent segments forming a channel. |
 | Flat Top/Bottom | `flattopbottom` | A sloped baseline with a flat (constant-price) opposite side. |
+| Linear Regression | `regressionchannel` | A least-squares line fitted to the closes between two times, with a ±2σ band around it and the fit's R² at its start. It follows the bars: the fit updates as an end is dragged or new bars arrive. |
 
 ### Pitchforks
 
@@ -234,12 +266,13 @@ Magnet, Measure, and Stay in drawing mode are toolbar *modes*, not placeable typ
 
 | Tool | Type key | What it does |
 |---|---|---|
-| Rectangle | `box` | An axis-aligned filled box. |
+| Rectangle | `box` | An axis-aligned filled box. Drag a corner handle to resize both sides, or the handle in the middle of a side to move that side alone. Its settings can switch on a **Midline**, a line halfway between the top and the bottom on screen (a range's 50% level), broken where the box's label sits, with its own color (the border color until you pick one) and style (dashed by default). From code: `chart.drawings.add('box', { anchors, props: { midline: true } })`, with optional `midColor` and `midStyle` (`'solid'`, `'dashed'` or `'dotted'`). |
 | Arrow | `arrow` | A straight arrow between two points. |
 | Ellipse | `ellipse` | A data-space ellipse in a bounding box. |
 | Triangle | `triangle` | A three-point filled triangle. |
 | Polyline | `polyline` | A multi-point connected path (finish on Enter/double-click). |
 | Brush | `freehand` | A freehand stroke captured from the drag path. |
+| Highlighter | `highlighter` | A wide, translucent freehand stroke, like a marker over text. Its settings are a color and a width. |
 | Circle | `circle` | A true pixel circle (round at any zoom) from center + edge. |
 | Rotated Rectangle | `rotatedrect` | A box rotated to a baseline plus a width. |
 | Path | `path` | A multi-point path with an end arrowhead. |
@@ -271,8 +304,8 @@ Magnet, Measure, and Stay in drawing mode are toolbar *modes*, not placeable typ
 
 | Tool | Type key | What it does |
 |---|---|---|
-| Fib Retracement | `fibretracement` | Horizontal retracement levels between two points. |
-| Fib Extension | `fibextension` | Extension levels projected from two points. |
+| Fib Retracement | `fibretracement` | Horizontal retracement levels between two points. The settings panel offers three level sets: **Classic** (the standard pullback ratios from the second point), **Extension** (measured from the first point, projecting targets past the second) and **OTE** (the 0.62–0.79 entry zone, equilibrium at 0.5, and targets beyond the swing). Every set lists the whole ladder of levels, the unused ones off. |
+| Fib Extension | `fibextension` | Extension levels projected from two points. Like the retracement, its levels can extend to the chart's edge and show their ratio, price, both or neither, on either side. |
 | Trend-Based Fib Extension | `fibextensiontrend` | Extension levels from a three-point move. |
 | Fib Fan | `fibfan` | Fan of rays at the Fibonacci ratios. |
 | Fib Time Zones | `fibtimezones` | Vertical lines at Fibonacci time intervals. |
@@ -287,10 +320,22 @@ Magnet, Measure, and Stay in drawing mode are toolbar *modes*, not placeable typ
 | Gann Box | `gannbox` | A box gridded at Gann ratios. |
 | Gann Square | `gannsquare` | A Gann grid + angle fan + concentric arcs over a box. |
 | Dedekind Tessellation | `dedekind` | Modular-group tiling of a user-defined time×price range (semicircles + verticals). Density via max curvature. |
-| Sonic | `sonic` | Mach-1 wavefront figure: circles sized from a user-drawn diameter, piled into a perpendicular shock wall. Per-circle colors via the levels gear. |
-| Supersonic | `supersonic` | Mach cone (M>1): same diameter-sized first circle, with a conical envelope. Mach number is adjustable. Per-circle colors via the levels gear. |
+| Sonic | `sonic` | Mach-1 wavefront figure: circles sized from a user-drawn diameter, piled into a perpendicular shock wall. Per-circle colors in the settings panel. |
+| Supersonic | `supersonic` | Mach cone (M>1): same diameter-sized first circle, with a conical envelope. Mach number is adjustable. Per-circle colors in the settings panel. |
 | Golden Sonic | `goldensonic` | Sonic Mach figure whose circle radii follow Fibonacci ratios (including under 1: 0.236…0.786, then 1, φ, φ², …). |
 | Golden Supersonic | `goldensupersonic` | Supersonic Mach cone with the same Fibonacci radii (under-1 through extensions). |
+
+### Price Action
+
+Placed with one click on a candle, these tools read the chart's own candles: they find their
+zone or level, follow price as new candles arrive, and stop at the event you pick in the settings
+panel, marking where it happened.
+
+| Tool | Type key | What it does |
+|---|---|---|
+| Fair Value Gap | `fairvaluegap` | Click the middle candle of three whose outer candles leave a gap (or a candle near it). The gap runs right until price tests it, reaches its halfway line or fills it, and a dot marks where. Set to flip, a filled gap that price then closes through carries on the other way. |
+| Order Block | `orderblock` | Click the candle: a down-close candle marks a bullish (demand) block, an up-close one a bearish (supply) block, over its body or its full range. It runs right until price tests it, reaches its halfway line or closes through it; a broken block can carry on as a breaker, the other way, until price returns to it. |
+| Liquidity | `liquidity` | Click near a candle's high for the liquidity resting above it, or near its low for the liquidity below. The level runs right until price sweeps it (a wick through that closes back inside) or breaks it (a close beyond), and a cross marks the sweep. |
 
 ### Patterns
 
@@ -316,8 +361,47 @@ whether it falls in that pattern's ideal Fibonacci band.
 | Tool | Type key | What it does |
 |---|---|---|
 | Date & Price Range | `datepricerange` | A box reporting the time span + price/% change it covers. |
-| Long/Short Position | `position` | An entry/stop/target box: click the entry, then drag in the profit direction (up for a long, down for a short). Shows risk:reward, percentages, dollar loss, and position size from your risk % and account balance (size is editable and back-solves the risk %). The gear panel has a long/short switch (mirrors the levels across the entry), exact level values in price or points, and per-label display toggles; zone colors and label styling sit on the quick bar. |
-| Magnifier | `magnifier` | A press-drag-release rectangle whose interior shows the same market at a **lower timeframe**, rendered in the chart's own price style *and colors* (candles, bars, line, area, Heikin Ashi; custom chart types fall back to candles) at true time/price positions. The timeframe chip on the rectangle's bottom-left corner is a dropdown — click it to switch — and the same pick leads the quick bar, beside the up/down color overrides and the border style; **Auto** subdivides the chart's timeframe, and both pickers offer only timeframes below the chart's own. The finer bars load in the background and follow live data; when the chart is already at the finest timeframe, or the area needs more bars than the tool will fetch, a notice inside the rectangle says so. Needs a market with a ranged data source (offline `data` arrays have nothing to fetch). |
+| Long/Short Position | `position` | An entry/stop/target box: click the entry, then drag in the profit direction (up for a long, down for a short). Shows risk:reward, percentages, the amount lost at the stop, and position size from your risk % and account balance (size is editable and back-solves the risk %). Once a candle inside the box reaches the entry, the box follows the trade: the stretch price has covered since the fill is shaded darker, a dashed line runs from the fill to the current price, and the header shows the open profit or loss; when the target or stop is hit, both stop at that candle and the header reads **Target hit** or **Stopped** (a candle reaching both counts as stopped). **Show trade progress** turns this off. The settings panel has a long/short switch (mirrors the levels across the entry), exact level values in price or points, and per-label display toggles; zone colors and label styling sit on the quick bar. |
+| Magnifier | `magnifier` | A press-drag-release rectangle whose interior shows the same market at a **lower timeframe**, rendered in the chart's own price style *and colors* (candles, bars, line, area, Heikin Ashi; line with markers and step line show as a line, columns as an area; custom chart types fall back to candles) at true time/price positions. The timeframe chip on the rectangle's bottom-left corner is a dropdown — click it to switch — and the same pick leads the quick bar, beside the up/down color overrides and the border style; **Auto** subdivides the chart's timeframe, and both pickers offer only timeframes below the chart's own. The finer bars load in the background and follow live data; when the chart is already at the finest timeframe, or the area needs more bars than the tool will fetch, a notice inside the rectangle says so. Needs a market with a ranged data source (offline `data` arrays have nothing to fetch). |
+| Anchored VWAP | `anchoredvwap` | Click a bar: the volume-weighted average price accumulates from it across every bar to its right, with ±σ bands and a fill between them. It follows the bars: the curve updates as the anchor is dragged or new bars arrive. |
+| Fixed Range Volume Profile | `fixedrangevp` | Two times bound a range, and the volume of its bars is bucketed into equal price rows: a histogram with its point of control, its value area high and low, and optional developing levels. An estimate from the chart's own bars, updated as an end is dragged or new bars arrive. |
+
+In the toolbar, the Measurements button lists the last two under **Volume**.
+
+---
+
+## Custom tools
+
+The catalogue above is what Vela ships. An app or a plugin can register drawing tools of its
+own, without forking Vela:
+
+```js
+import { defineDrawing } from '@luxalgo/vela/plugin';
+
+defineDrawing({
+    type: 'acme.cross',     // the type key: namespace it
+    label: 'Cross',
+    anchors: 1,
+    shapes: (c) => (c.points[0] ? [{ kind: 'marker', at: c.points[0], shape: 'cross', size: 14 }] : []),
+});
+```
+
+- **A custom tool behaves like a built-in one.** It sits in the toolbar, in a built-in group or
+  in a group of its own, and it places, edits, undoes, copies and saves the same way. A tool
+  can also compute from the chart's bars, add handles of its own, define its settings, and
+  name parts that react to the pointer.
+- **Its type key works wherever a built-in key does:** `setTool`, `add`, the `drawings` option's
+  `tools` and `groups`, favorites, remembered settings and saved styles.
+- **Register it before or after the chart is built.** A chart's toolbar follows the tools that
+  are registered, and the chart raises `drawing:types` when they change.
+- **A drawing outlives its tool.** When a saved document holds a drawing whose tool is not
+  registered on the page, the chart keeps it as a placeholder: a dashed outline of its points
+  that you can select, move and delete. `toJSON()` saves it back exactly as it was, and it
+  becomes the real drawing as soon as its tool is registered.
+
+The reference for writing a tool is
+[Drawing tools — `defineDrawing`](../contributing/plugin-sdk.md#drawing-tools--definedrawing) in
+the plugin SDK.
 
 ---
 
@@ -350,7 +434,7 @@ chart.drawings.lock(d.id);          // make it non-interactive
 chart.drawings.showToolbar(false);  // hide the toolbar (drawings still work from code)
 ```
 
-See the [`chart.drawings` reference](./api-reference.md#chartdrawings-control-surface) for the full
+See the [`chart.drawings` reference](./api-reference.md#chartdrawings--the-drawings-control-surface) for the full
 method list and which methods are gated by renderer support.
 
 ---
@@ -375,12 +459,51 @@ chart.on('drawing:tool', ({ type }) => { /* armed tool changed; null = pointer *
 chart.on('drawing:snap', ({ mode }) => { /* magnet mode changed */ });
 chart.on('drawing:stay', ({ on }) => { /* stay-in-drawing-mode changed */ });
 chart.on('drawing:mode', ({ mode }) => { /* measure/eraser entered or left */ });
+chart.on('drawing:types', () => { /* a tool was registered, replaced or unregistered */ });
 ```
 
 The renderer keeps owning the mutual exclusion — arming a tool exits measure/eraser
 (and vice versa), and the outcome always lands on the events, so an external UI only
 ever mirrors. One-shot tools disarm themselves after placing (back to `null` on
 `drawing:tool`) unless stay-in-drawing-mode is on; the brush family always stays armed.
+`drawing:types` tells a toolbar of your own to rebuild its tool list: read it with
+`drawingTypes()` from `@luxalgo/vela/plugin`, which returns every registered tool with its
+label, icon and group, [custom tools](#custom-tools) included.
+
+## Values, readouts, hover and click
+
+A drawing can give something back to your app: its price at a time, the values it reports,
+and what the pointer does on it.
+
+```js
+// The line's price at a time: null past its ends, and for a tool that reports no value.
+const level = chart.drawings.valueAt(line.id, Date.now());
+if (level != null) alerts.check(level);
+
+chart.drawings.readout(line.id);   // [{ label, value, key?, color? }]: the rows the data window lists
+chart.drawings.at(240, 120);       // { id, part } under a plot pixel, or null
+chart.drawings.hovered();          // { id, part } under the pointer, or null
+
+// More for the magnet to snap to: a point, a price level, or a time.
+const removeSource = chart.drawings.addSnapSource(({ price }) => [{ price: Math.round(price / 100) * 100 }, { price: vwap }]);
+
+chart.on('drawing:hover', ({ id, part }) => { /* id is null when the pointer leaves the drawings */ });
+chart.on('drawing:click', ({ id, part, time, price }) => { /* a press and release on a drawing, without a drag */ });
+```
+
+- **`valueAt`** is what an alert on a drawing compares the price with. The trend line, the ray,
+  the extended line, the horizontal line and the horizontal ray report their level; a line
+  that extends reports it past its points too. A [custom tool](#custom-tools) reports
+  whatever its definition returns. Every other built-in tool returns `null`.
+- **`readout`** returns the values a tool reports. No built-in tool reports any today; a custom
+  tool's rows also show in the data window, one group per drawing, after the indicators.
+- **`addSnapSource`** adds magnet targets from your app: an indicator's values, round prices,
+  a session's open. A target takes the point only from within a few pixels of the pointer, in
+  weak and strong mode alike, and only when it is nearer than the candle point. A price level
+  snaps the price and leaves the time to the candle. With the magnet off nothing snaps. A
+  custom tool can offer its own points and levels the same way.
+- **`part`** names the part of the drawing under the pointer, for a tool that names its parts
+  (a level, a label); it is `null` over a plain body and for every built-in tool.
 
 ## Favorite tools
 
@@ -388,26 +511,83 @@ ever mirrors. One-shot tools disarm themselves after placing (back to `null` on
 chart.drawings.favorites();                     // ['trendline', 'box'] — starred, in star order
 chart.drawings.isFavorite('trendline');         // true
 chart.drawings.setFavorite('ray', true);        // star / unstar one type
-chart.drawings.setFavorites(['ray', 'box']);    // replace the whole set (unknown types dropped)
+chart.drawings.setFavorites(['ray', 'box', 'acme.spiral']);  // replace the whole set
 
 chart.on('drawing:favorites', ({ favorites }) => { /* the set changed (star click or code) */ });
 ```
 
 The shell persists the set with its other state when `persist` is enabled, and restores it on
-the next load.
+the next load. `setFavorites` leaves out a type that is not registered and stars it once it
+is: a [custom tool](#custom-tools) registered after the restore still comes back starred.
 
 ## Persistence, undo & clipboard
 
 - **Save / restore.** `chart.drawings.toJSON()` returns a versioned `DrawingsDocument`; pass it
   back to `chart.drawings.fromJSON(doc)` to restore. The restore path is lenient with untrusted
-  input — malformed or unknown-type entries are dropped, never thrown. Drawings are **not**
-  auto-persisted; storing the document is up to your app.
+  input — malformed entries are dropped, never thrown. A drawing with a point whose time or price
+  is not a finite number (`NaN`, `Infinity`) counts as malformed. A drawing whose type is not registered on
+  the page is **kept**, as a [placeholder](#custom-tools) that saves back unchanged, so a
+  document survives a page that lacks one of its tools. Drawings are **not** auto-persisted;
+  storing the document is up to your app.
+- **Tool settings.** Each tool remembers how its last drawing was styled: its colors, widths, text
+  styling (never the words) and its own settings, such as a Fib's levels or a position's account
+  size. The next drawing of that type starts from them, whether you style one drawing or several
+  at once. `chart.drawings.toolDefaults()` returns them as plain JSON and `setToolDefaults()`
+  restores them; the workspace and widget save them in their state document, together with the
+  magnet and stay-in-drawing-mode, so a reload keeps them. `resetToolDefaults(type)` sends a tool
+  back to its factory look. `setToolDefaults()` keeps the settings of a tool that is not
+  registered, for when it is.
+- **Saved styles.** `chart.drawings.toolTemplates()` returns every tool's saved styles and
+  `setToolTemplates()` replaces them, and `drawing:templates` follows changes. The workspace and
+  widget keep them with the other tool settings. The styles of a tool that is not registered are
+  kept too.
+- **Timeframes.** A drawing's `showOn` lists the timeframe bands it shows on (`'s'`, `'1'`, `'5'`,
+  `'15'`, `'60'`, `'240'`, `'D'`, `'W'`, `'M'`); a chart on any other timeframe — a custom one
+  counts as the band below it — hides it. Leave it unset to show the drawing everywhere.
 - **Undo / redo.** `chart.drawings.undo()` / `redo()` (and `canUndo()` / `canRedo()`) walk a
   snapshot history. A multi-target action (multi-drag, multi-delete, duplicate, paste) is one
   undo step.
 - **Clipboard.** `copyToClipboard(ids)` + `paste()`, or `duplicate(ids)` / `clone(id)`, mint fresh
   copies (new ids) and select them — an in-memory, per-chart clipboard. On the chart, the
   popup's overflow menu, **Ctrl/Cmd+D**, and a **Ctrl/Cmd+drag** of the body do the same.
+- **Remove everything.** `chart.drawings.clear()` deletes every drawing, locked ones included,
+  as one undo step.
+
+### Drawings per symbol
+
+By default a chart keeps its drawings when its symbol changes: a trend line drawn on one
+instrument stays at the same prices on the next. Set `clearOnSymbolChange` to make the drawings
+belong to the symbol instead:
+
+```js
+new Vela('#chart', { symbol: 'AAPL', drawings: { clearOnSymbolChange: true } });
+// or on a live chart:
+chart.drawings.setClearOnSymbolChange(true);
+```
+
+- **A switch to another symbol removes every drawing.** A timeframe or session change keeps
+  them.
+- **They go as the switch starts**, before the new bars load, so they never sit on the new
+  instrument's prices. The removal clears the undo history and raises one
+  `drawing:replaced` (`cause: 'symbol'`) in place of a `drawing:removed` per drawing, the way
+  `fromJSON` replaces a document: the user removed nothing.
+- **A restored state keeps its drawings.** `applyState()` and a `persist` boot put back the
+  document's drawings together with its symbol.
+
+Vela itself stores nothing per symbol: with the option on and no store, a symbol's drawings are
+gone once you leave it. To bring them back, keep one document per symbol in your app:
+
+```js
+const bySymbol = new Map();
+const save = () => bySymbol.set(chart.market.symbol, chart.drawings.toJSON());
+for (const ev of ['drawing:created', 'drawing:edited', 'drawing:removed', 'drawing:history']) chart.on(ev, save);
+chart.on('market:changed', ({ symbol }) => chart.drawings.fromJSON(bySymbol.get(symbol)));
+```
+
+Save on the drawing events, not on `market:changed`: by then the old symbol's drawings are
+already removed. `drawing:history` is the event of an undo or a redo, which raises none of the
+other three. Do not save on `drawing:replaced` with `cause: 'symbol'`: the chart is empty then
+because the new symbol's drawings are still to come.
 
 ---
 
@@ -416,8 +596,20 @@ the next load.
 Interactive drawing requires a renderer that declares the `userDrawings` capability — the **native
 renderer** does; a minimal custom adapter may not. When unsupported,
 `chart.drawings.supported` is `false`, the interactive methods warn and no-op, **but** the
-core-owned methods (`add` of the model, `all`, `toJSON`/`fromJSON`, `undo`/`redo`) still work, so a
-document round-trips even without an on-chart toolbar.
+core-owned methods (`all`, `update`, `remove`, `toJSON`/`fromJSON`, `undo`/`redo`) still work, so a
+document round-trips even without an on-chart toolbar. Placing a drawing (`add`) is interactive and
+returns `null` there; restore drawings with `fromJSON` instead.
+
+The methods that [give something back](#values-readouts-hover-and-click) do not warn there, and
+answer with what the model alone knows:
+
+- `valueAt` reads a line straight in time and price, and has nothing a tool computes from the
+  chart's bars. `readout` returns the rows a tool reports without them.
+- `at` and `hovered` return `null`, and `drawing:hover` and `drawing:click` never fire.
+- `addSnapSource` keeps the source, and nothing asks it.
+
+A custom renderer shows [custom tools](#custom-tools) once it paints their shapes: see
+[Adding a renderer](../contributing/adding-a-renderer.md#user-drawings-interactive).
 
 > **Stability:** the drawing-tools API is young and may change before a 1.0 release. The persisted
 > `DrawingsDocument` is versioned and migrated forward.

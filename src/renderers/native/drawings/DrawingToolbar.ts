@@ -4,11 +4,43 @@ import type { ToolbarDefinition, ToolGroup, ToolSection } from '../../../core/dr
 import { icon } from '../../../core/icons';
 import { applyChromeTokens } from '../../shared/theme-tokens';
 import { attachChromeTooltip } from '../../shared/chrome-tooltip';
+import { announceSurface } from '@luxalgo/vela-ui/surface-events';
+import { holdForExit, type SurfaceExit } from '@luxalgo/vela-ui/surface-exit';
+import { msg } from '../../../core/i18n/message';
+import { textOf, upperCase } from '../../../core/i18n/text';
+import type { MessageLike, Translator } from '../../../core/i18n/types';
+import { css } from '@luxalgo/vela-ui/css';
+import { t } from '@luxalgo/vela-ui/t';
+
+
+const TEXT = {
+    cursor: msg('drawing.toolbar.cursor', 'Cursor'),
+    measure: msg('drawing.toolbar.measure', 'Measure'),
+    eraser: msg('drawing.toolbar.eraser', 'Eraser (click/drag to delete)'),
+    stay: msg('drawing.toolbar.stay', 'Stay in drawing mode'),
+    sync: msg('drawing.toolbar.sync', 'Sync drawings on all charts'),
+    collapse: msg('drawing.toolbar.collapse', 'Collapse toolbar'),
+    expand: msg('drawing.toolbar.expand', 'Expand toolbar'),
+    removeFavorite: msg('drawing.toolbar.removeFavorite', 'Remove from favorites'),
+    addFavorite: msg('drawing.toolbar.addFavorite', 'Add to favorites'),
+    more: msg('drawing.toolbar.more', '{tool} — more'),
+    magnetSnap: msg('drawing.toolbar.magnetSnap', 'Magnet snap'),
+    magnetOff: msg('drawing.toolbar.magnetSnapOff', 'Magnet snap: Off'),
+    magnetWeak: msg('drawing.toolbar.magnetSnapWeak', 'Magnet snap: Weak'),
+    magnetStrong: msg('drawing.toolbar.magnetSnapStrong', 'Magnet snap: Strong'),
+    magnet: msg('drawing.toolbar.magnet', 'Magnet'),
+    off: msg('drawing.toolbar.magnet.off', 'Off'),
+    weak: msg('drawing.toolbar.magnet.weak', 'Weak'),
+    strong: msg('drawing.toolbar.magnet.strong', 'Strong'),
+};
 
 /** Expanded bar width in px — a docked host's left-gutter reservation must match it. */
 export const TOOLBAR_WIDTH = 44;
 /** Collapsed-strip width in px — just the expand chevron. */
 export const TOOLBAR_COLLAPSED_WIDTH = 16;
+/** Space between the bar's edge and an open flyout: the clearance the topbar dropdowns
+ *  keep below the topbar. */
+const FLYOUT_GAP = 3;
 
 /** Cosmetic/placement options — defaults reproduce the in-renderer docked bar exactly. */
 export interface DrawingToolbarOptions {
@@ -28,6 +60,9 @@ export interface DrawingToolbarOptions {
      *  linked — edits and removals follow (a multi-chart host's concern — a
      *  single-chart bar omits the callback and never shows it). */
     onDrawingsSync?: (on: boolean) => void;
+    /** The chart's (or the workspace's) translator, read each time the bar renders text.
+     *  Absent: English. */
+    i18n?: () => Translator;
 }
 
 /**
@@ -56,6 +91,9 @@ export class DrawingToolbar {
     private flyout: HTMLDivElement | null = null;
     private flyoutOwnerId: string | null = null; // group id (or MAGNET_ID) whose flyout is open
     private flyoutCell: HTMLElement | null = null; // the cell the open flyout is anchored to
+    /** Closed flyouts still playing their exit animation, by owner id — reopening the same
+     *  owner takes its element back instead of stacking a second one on it. */
+    private readonly exitingFlyouts = new Map<string, { fly: HTMLDivElement; exit: SurfaceExit }>();
     private readonly groupCells = new Map<string, HTMLElement>(); // the composite cell (hover/active bg + flyout anchor)
     private readonly groupIcons = new Map<string, HTMLButtonElement>(); // the icon button inside each cell
     private cursorBtn: HTMLButtonElement | null = null;
@@ -84,6 +122,7 @@ export class DrawingToolbar {
     private readonly dock: 'absolute' | 'static';
     private readonly onCollapse: (collapsed: boolean) => void;
     private readonly onDrawingsSync: ((on: boolean) => void) | null;
+    private readonly i18n: (() => Translator) | null;
 
     constructor(
         private readonly host: HTMLElement,
@@ -101,11 +140,22 @@ export class DrawingToolbar {
         this.dock = options.dock ?? 'absolute';
         this.onCollapse = options.onCollapse ?? (() => {});
         this.onDrawingsSync = options.onDrawingsSync ?? null;
+        this.i18n = options.i18n ?? null;
         ensureStyles();
         this.root = document.createElement('div');
         this.root.className = 'vela-dtb';
         this.styleRoot();
         host.appendChild(this.root);
+    }
+
+    private t(m: MessageLike, values?: Record<string, string | number>): string {
+        return textOf(this.i18n?.() ?? null, m, values);
+    }
+
+    /** Re-read every label in the current language (the chart's language changed). */
+    relabel(): void {
+        this.closeFlyout();
+        this.rebuild();
     }
 
     /** Live divider/border ink — the option override, else the current theme's border
@@ -138,8 +188,10 @@ export class DrawingToolbar {
     }
 
     setDefinition(def: ToolbarDefinition): void {
-        this.def = def;
-        for (const g of def.groups) {
+        this.closeFlyout(); // it lists the previous definition's rows, anchored to a cell rebuilt below
+        // A group with no tool and no action has nothing to arm and nothing to list.
+        this.def = { groups: def.groups.filter((g) => g.tools.length > 0 || (g.actions?.length ?? 0) > 0) };
+        for (const g of this.def.groups) {
             const first = g.tools[0];
             if (first && !this.lastUsed.has(g.id)) this.lastUsed.set(g.id, first.type);
         }
@@ -163,7 +215,7 @@ export class DrawingToolbar {
     private paintStar(el: HTMLElement, type: DrawingTypeKey): void {
         const on = this.favorites.has(type);
         el.classList.toggle('vela-fav', on);
-        el.setAttribute('aria-label', on ? 'Remove from favorites' : 'Add to favorites');
+        el.setAttribute('aria-label', this.t(on ? TEXT.removeFavorite : TEXT.addFavorite));
         el.setAttribute('aria-pressed', on ? 'true' : 'false');
         el.innerHTML = sizedIcon(on ? STAR_FILLED_ICON : STAR_ICON);
     }
@@ -194,6 +246,7 @@ export class DrawingToolbar {
 
     destroy(): void {
         this.closeFlyout();
+        for (const { exit } of [...this.exitingFlyouts.values()]) exit.finish();
         for (const dispose of this.tipDisposers.splice(0)) dispose();
         this.root.remove();
     }
@@ -204,7 +257,7 @@ export class DrawingToolbar {
         this.root.replaceChildren();
         this.groupCells.clear();
         this.groupIcons.clear();
-        this.cursorBtn = this.makeButton(CURSOR_ICON, 'Cursor', () => this.onCursorClick());
+        this.cursorBtn = this.makeButton(CURSOR_ICON, this.t(TEXT.cursor), () => this.onCursorClick());
         this.root.appendChild(this.cursorBtn);
         if (this.def.groups.length > 0) this.root.appendChild(this.divider());
         for (const g of this.def.groups) {
@@ -214,20 +267,20 @@ export class DrawingToolbar {
         }
         // Measure ruler + eraser + magnet — renderer-local modes, not persistent-drawing tools.
         this.root.appendChild(this.divider());
-        this.measureBtn = this.makeButton(RULER_ICON, 'Measure', () => this.onMeasure());
+        this.measureBtn = this.makeButton(RULER_ICON, this.t(TEXT.measure), () => this.onMeasure());
         this.root.appendChild(this.measureBtn);
-        this.eraserBtn = this.makeButton(ERASER_ICON, 'Eraser (click/drag to delete)', () => this.onEraser());
+        this.eraserBtn = this.makeButton(ERASER_ICON, this.t(TEXT.eraser), () => this.onEraser());
         this.root.appendChild(this.eraserBtn);
         this.root.appendChild(this.makeMagnetCell());
-        this.stayBtn = this.makeButton(STAY_ICON, 'Stay in drawing mode', () => this.toggleStay());
+        this.stayBtn = this.makeButton(STAY_ICON, this.t(TEXT.stay), () => this.toggleStay());
         this.root.appendChild(this.stayBtn);
         // Drawings-sync toggle — only a multi-chart host provides the callback.
         if (this.onDrawingsSync) {
-            this.syncBtn = this.makeButton(SYNC_ICON, 'Sync drawings on all charts', () => this.toggleDrawingsSync());
+            this.syncBtn = this.makeButton(SYNC_ICON, this.t(TEXT.sync), () => this.toggleDrawingsSync());
             this.root.appendChild(this.syncBtn);
         }
         // Collapse/expand toggle — pinned to the bottom; the only child a collapsed strip shows.
-        this.collapseBtn = this.makeButton(COLLAPSE_ICON, 'Collapse toolbar', () => this.toggleCollapsed());
+        this.collapseBtn = this.makeButton(COLLAPSE_ICON, this.t(TEXT.collapse), () => this.toggleCollapsed());
         this.collapseBtn.classList.add('vela-dtb-collapse');
         this.root.appendChild(this.collapseBtn);
         this.paintMeasure();
@@ -252,7 +305,7 @@ export class DrawingToolbar {
     private paintCollapse(): void {
         const b = this.collapseBtn;
         if (!b) return;
-        const label = this.collapsed ? 'Expand toolbar' : 'Collapse toolbar';
+        const label = this.t(this.collapsed ? TEXT.expand : TEXT.collapse);
         b.innerHTML = hitHtml(this.collapsed ? EXPAND_ICON : COLLAPSE_ICON, 12);
         b.setAttribute('aria-label', label);
         this.tipText.set(b, label);
@@ -282,7 +335,7 @@ export class DrawingToolbar {
             arrow = document.createElement('button'); // its own hover target, hidden until the cell is hovered (CSS)
             arrow.type = 'button';
             arrow.className = 'vela-dtb-arrow';
-            arrow.setAttribute('aria-label', `${label} — more`);
+            arrow.setAttribute('aria-label', this.t(TEXT.more, { tool: label }));
             arrow.innerHTML = arrowHitHtml(ARROW_ICON);
             arrow.addEventListener('click', (e) => {
                 e.stopPropagation();
@@ -297,19 +350,23 @@ export class DrawingToolbar {
     }
 
     private makeGroupCell(g: ToolGroup): HTMLElement {
-        const multi = g.tools.length > 1;
-        const { cell, icon } = this.makeCell(g.label, {
+        // The chevron opens the menu beside an icon that arms a tool. Without a tool the icon
+        // opens the menu itself, so it needs none.
+        const multi = g.tools.length > 0 && g.tools.length + (g.actions?.length ?? 0) > 1;
+        const { cell, icon } = this.makeCell(this.t(g.label), {
             multi,
             onIcon: () => this.onGroupIconClick(g),
             onArrow: multi ? () => this.onArrowClick(g) : undefined,
         });
+        if (g.tools.length === 0) icon.setAttribute('aria-haspopup', 'menu');
+        cell.dataset.group = g.id; // a host finds a group's cell by id, never by its label
         this.groupCells.set(g.id, cell);
         this.groupIcons.set(g.id, icon);
         return cell;
     }
 
     private makeMagnetCell(): HTMLElement {
-        const { cell, icon } = this.makeCell('Magnet snap', {
+        const { cell, icon } = this.makeCell(this.t(TEXT.magnetSnap), {
             iconSvg: MAGNET_ICON,
             multi: true,
             onIcon: () => this.toggleMagnet(),
@@ -329,10 +386,22 @@ export class DrawingToolbar {
         this.onArm(null);
     }
 
-    /** Clicking the icon arms the group's last-used tool (it does NOT open the flyout). */
+    /** Clicking the icon arms the group's last-used tool (it does NOT open the flyout). A
+     *  group with no tool yet has only its menu to offer, so there the icon toggles it. */
     private onGroupIconClick(group: ToolGroup): void {
-        const type = this.lastUsed.get(group.id) ?? group.tools[0]?.type;
+        if (group.tools.length === 0) {
+            this.onArrowClick(group);
+            return;
+        }
+        const type = this.toolOf(group)?.type;
         if (type) this.onArm(type);
+    }
+
+    /** The tool the group's icon shows and arms: its last-used one while that tool is still
+     *  listed, else its first. */
+    private toolOf(group: ToolGroup): ToolGroup['tools'][number] | undefined {
+        const type = this.lastUsed.get(group.id);
+        return group.tools.find((t) => t.type === type) ?? group.tools[0];
     }
 
     /** Clicking the chevron toggles the group's flyout (same group → close; another → switch). */
@@ -400,8 +469,7 @@ export class DrawingToolbar {
         const cell = this.magnetCell;
         const icon = this.magnetIcon;
         if (!cell || !icon) return;
-        const label = this.magnetMode === 'off' ? 'Off' : this.magnetMode === 'weak' ? 'Weak' : 'Strong';
-        this.tipText.set(cell, `Magnet snap: ${label}`);
+        this.tipText.set(cell, this.t(this.magnetMode === 'off' ? TEXT.magnetOff : this.magnetMode === 'weak' ? TEXT.magnetWeak : TEXT.magnetStrong));
         const on = this.magnetMode !== 'off';
         cell.dataset.active = on ? '1' : '';
         icon.style.opacity = on ? '1' : '0.5';
@@ -452,13 +520,19 @@ export class DrawingToolbar {
      *  outside-dismiss. Callers fill it with items. */
     private beginFlyout(ownerId: string, cell: HTMLElement): HTMLDivElement {
         const t = this.theme;
-        const fly = document.createElement('div');
+        const back = this.exitingFlyouts.get(ownerId);
+        if (back) {
+            this.exitingFlyouts.delete(ownerId);
+            back.exit.cancel();
+            back.fly.replaceChildren();
+        }
+        const fly = back?.fly ?? document.createElement('div');
         fly.className = 'vela-dtb-flyout';
-        // square LEFT corners (butts flush against the bar), rounded RIGHT corners; no left border so the seam is invisible
+        // A detached card like the topbar dropdowns, on the bar's own surface: over a chart of
+        // that same color its edge comes from the menu border + shadow.
         fly.style.cssText =
-            `position:absolute;z-index:23;display:flex;flex-direction:column;gap:2px;padding:4px;border-radius:0 8px 8px 0;` +
-            // Same elevated surface as every other menu (chart settings, context menus, …).
-            `background:var(--vela-surface-elev);border:1px solid ${this.borderColor};border-left:none;box-shadow:var(--vela-shadow);pointer-events:auto;` +
+            `position:absolute;z-index:23;display:flex;flex-direction:column;gap:2px;padding:4px;border-radius:var(--vela-radius-md);` +
+            `background:var(--vela-surface);border:1px solid ${this.borderOverride ?? 'var(--vela-border-strong)'};box-shadow:var(--vela-shadow);pointer-events:auto;` +
             `overflow-y:auto;overscroll-behavior:contain;`;
         // The flyout is hosted OUTSIDE the bar root (it must escape its overflow), so it
         // carries its own copy of the tokens.
@@ -467,10 +541,8 @@ export class DrawingToolbar {
         const r = cell.getBoundingClientRect();
         const rootR = this.root.getBoundingClientRect();
         const hostR = this.host.getBoundingClientRect();
-        // start 1px inside the bar's right edge, covering its border so the menu connects seamlessly
-        // to the (full-width) selected button — no dark gap, no border seam.
         const top = r.top - hostR.top;
-        fly.style.left = `${rootR.right - hostR.left - 1}px`;
+        fly.style.left = `${rootR.right - hostR.left + FLYOUT_GAP}px`;
         fly.style.top = `${top}px`;
         // Cap height to the remaining space in the host so long tool lists scroll instead of clipping.
         fly.style.maxHeight = `${Math.max(120, hostR.height - top - 8)}px`;
@@ -489,17 +561,22 @@ export class DrawingToolbar {
         if (!cell) return;
         const fly = this.beginFlyout(group.id, cell);
         const sections: ToolSection[] = group.sections ?? [{ label: '', tools: group.tools }];
+        const actions = group.actions ?? [];
+        const badge = sections.some((s) => s.tools.some((tool) => !!tool.icon)) || actions.some((a) => !!a.icon);
+        // Without a tool the menu would open on bare commands: the group's name says whose.
+        if (group.tools.length === 0) fly.appendChild(this.flyoutHeader(this.t(group.label)));
         for (let si = 0; si < sections.length; si++) {
             const section = sections[si]!;
             if (section.label) {
                 if (si > 0) fly.appendChild(this.flyoutSeparator());
-                fly.appendChild(this.flyoutHeader(section.label));
+                fly.appendChild(this.flyoutHeader(this.t(section.label)));
             }
             for (const tool of section.tools) {
                 fly.appendChild(
                     this.makeFlyoutItem({
                         icon: tool.icon,
-                        label: tool.label,
+                        badge,
+                        label: this.t(tool.label),
                         selected: tool.type === this.active,
                         shortcut: this.shortcuts.get(tool.type),
                         onSelect: () => this.onArm(tool.type),
@@ -511,22 +588,38 @@ export class DrawingToolbar {
                 );
             }
         }
+        if (actions.length > 0 && group.tools.length > 0) fly.appendChild(this.flyoutSeparator());
+        for (const action of actions) {
+            fly.appendChild(
+                this.makeFlyoutItem({
+                    icon: action.icon ? icon(action.icon) : undefined,
+                    badge,
+                    label: action.label,
+                    action: action.id,
+                    onSelect: () => {
+                        this.closeFlyout();
+                        action.run();
+                    },
+                }),
+            );
+        }
+        announceSurface(fly, true, 'menu', cell);
     }
 
     private openMagnetFlyout(): void {
         const cell = this.magnetCell;
         if (!cell) return;
         const fly = this.beginFlyout(MAGNET_ID, cell);
-        fly.appendChild(this.flyoutHeader('Magnet'));
-        const modes: readonly [SnapMode, string][] = [
-            ['off', 'Off'],
-            ['weak', 'Weak'],
-            ['strong', 'Strong'],
+        fly.appendChild(this.flyoutHeader(this.t(TEXT.magnet)));
+        const modes: readonly [SnapMode, MessageLike][] = [
+            ['off', TEXT.off],
+            ['weak', TEXT.weak],
+            ['strong', TEXT.strong],
         ];
         for (const [mode, label] of modes) {
             fly.appendChild(
                 this.makeFlyoutItem({
-                    label,
+                    label: this.t(label),
                     selected: mode === this.magnetMode,
                     onSelect: () => {
                         this.applyMagnet(mode);
@@ -535,12 +628,13 @@ export class DrawingToolbar {
                 }),
             );
         }
+        announceSurface(fly, true, 'menu', cell);
     }
 
     private flyoutHeader(text: string): HTMLElement {
         const t = this.theme;
         const header = document.createElement('div');
-        header.textContent = text.toUpperCase();
+        header.textContent = upperCase(text, this.i18n?.().locale);
         header.style.cssText =
             `padding:6px 12px 2px 8px;font:var(--vela-font-size-sm) ${t.fontFamily};font-weight:600;letter-spacing:0.04em;` +
             `color:var(--vela-fg-muted);user-select:none;`;
@@ -553,11 +647,14 @@ export class DrawingToolbar {
         return div;
     }
 
-    /** A flyout row, left to right: optional leading icon, label, a check when it's the selected
-     *  entry, an optional shortcut hint, and — at the far right — the favorite star (tool rows).
-     *  Hover tint is CSS (`.vela-dtb-item:hover`), so navigating the menu stays smooth. */
+    /** A flyout row, left to right: optional leading icon badge, label, a check when it's the
+     *  selected entry, an optional shortcut hint, and — at the far right — the favorite star (tool
+     *  rows). Hover tint is CSS (`.vela-dtb-item:hover`), so navigating the menu stays smooth. */
     private makeFlyoutItem(opts: {
         icon?: string;
+        /** Reserve the badge column on an icon-less row (a flyout whose other rows carry icons),
+         *  so labels align. A row with an icon always gets its badge. */
+        badge?: boolean;
         label: string;
         selected?: boolean;
         /** Shortcut hint (pre-formatted display string) rendered right-aligned, left of the star. */
@@ -565,18 +662,25 @@ export class DrawingToolbar {
         onSelect: () => void;
         /** Star toggle (tool rows only — mode rows have no favorites). */
         favorite?: { type: DrawingTypeKey; toggle: () => void };
+        /** A command row's action id, written as `data-action`: what tells it from a tool row. */
+        action?: string;
     }): HTMLButtonElement {
         const t = this.theme;
         const item = document.createElement('button');
         item.type = 'button';
         item.className = 'vela-dtb-item';
         item.setAttribute('aria-label', opts.label);
-        item.style.cssText = `display:flex;align-items:center;gap:8px;padding:5px 10px 5px 8px;cursor:pointer;color:${t.textColor};border-radius:var(--vela-radius-sm);font:13px ${t.fontFamily};white-space:nowrap;min-width:148px;`;
-        if (opts.icon) {
-            const icon = document.createElement('span');
-            icon.style.cssText = 'width:18px;height:18px;display:flex;align-items:center;justify-content:center;flex:none;';
-            icon.innerHTML = sizedIcon(opts.icon);
-            item.appendChild(icon);
+        const badged = opts.badge === true || !!opts.icon;
+        // A badged row grows to the 24px badge, so it trims its own vertical padding.
+        const box = badged ? 'gap:10px;padding:4px 10px 4px 6px;' : 'gap:8px;padding:5px 10px 5px 8px;';
+        item.style.cssText = `display:flex;align-items:center;${box}cursor:pointer;color:${t.textColor};border-radius:var(--vela-radius-sm);font:13px ${t.fontFamily};white-space:nowrap;min-width:148px;`;
+        if (opts.selected) item.dataset.selected = '1';
+        if (opts.action) item.dataset.action = opts.action;
+        if (badged) {
+            const badge = document.createElement('span');
+            badge.className = 'vela-dtb-badge';
+            if (opts.icon) badge.innerHTML = opts.icon;
+            item.appendChild(badge);
         }
         const label = document.createElement('span');
         label.textContent = opts.label;
@@ -628,9 +732,17 @@ export class DrawingToolbar {
 
     private closeFlyout(): void {
         this.starEls.clear();
-        if (this.flyout) {
-            this.flyout.remove();
+        const fly = this.flyout;
+        if (fly) {
+            // Cleared before announcing: a listener that closes the flyout must not re-enter.
             this.flyout = null;
+            announceSurface(fly, false, 'menu', this.flyoutCell);
+            const owner = this.flyoutOwnerId ?? '';
+            const exit = holdForExit(fly, () => {
+                if (this.exitingFlyouts.get(owner)?.fly === fly) this.exitingFlyouts.delete(owner);
+                fly.remove();
+            });
+            if (exit) this.exitingFlyouts.set(owner, { fly, exit });
             this.flyoutCell?.classList.remove('vela-open');
             this.flyoutCell = null;
             this.flyoutOwnerId = null;
@@ -642,12 +754,11 @@ export class DrawingToolbar {
     private paintGroupIcon(group: ToolGroup): void {
         const iconBtn = this.groupIcons.get(group.id);
         if (!iconBtn) return;
-        const type = this.lastUsed.get(group.id) ?? group.tools[0]?.type;
-        const tool = group.tools.find((t) => t.type === type) ?? group.tools[0];
-        iconBtn.innerHTML = hitHtml(tool?.icon ?? '');
+        const tool = this.toolOf(group);
+        iconBtn.innerHTML = hitHtml(tool?.icon ?? group.icon ?? EMPTY_GROUP_ICON);
         // The tip names the tool the icon arms (the group's last-used), not the group label.
         const cell = this.groupCells.get(group.id);
-        if (cell) this.tipText.set(cell, tool?.label ?? group.label);
+        if (cell) this.tipText.set(cell, this.t(tool?.label ?? group.label));
     }
 
     /** Reconcile active tints from state (armed group / open flyout / cursor / modes). Active is a
@@ -702,44 +813,42 @@ function ensureStyles(): void {
         s.id = STYLE_ID;
         document.head.appendChild(s);
     }
-    s.textContent = `
-.vela-dtb-hit{width:22px;height:22px;display:flex;align-items:center;justify-content:center;border-radius:var(--vela-radius-md);transition:background var(--vela-dur-fast) ease,color var(--vela-dur-fast) ease;}
+    s.textContent = css`@layer vela.chrome {
+
+.vela-dtb-hit{width:22px;height:22px;display:flex;align-items:center;justify-content:center;border-radius:${t.radius.md};transition:background ${t.dur.fast} ease,color ${t.dur.fast} ease;}
 .vela-dtb-hit--arrow{width:11px;height:22px;}
-.vela-dtb-btn{position:relative;width:100%;height:30px;flex:none;display:flex;align-items:center;justify-content:center;cursor:pointer;color:inherit;background:transparent;border:none;padding:0;transition:color var(--vela-dur-fast) ease;}
-.vela-dtb-btn:hover{color:var(--vela-fg-bright);}
-.vela-dtb-btn:hover .vela-dtb-hit{background:var(--vela-hover);}
-.vela-dtb-btn[data-active='1']{color:var(--vela-fg-bright);}
-.vela-dtb-btn[data-active='1'] .vela-dtb-hit{background:var(--vela-active);}
+.vela-dtb-btn{position:relative;width:100%;height:30px;flex:none;display:flex;align-items:center;justify-content:center;cursor:pointer;color:inherit;background:transparent;border:none;padding:0;transition:color ${t.dur.fast} ease;}
+.vela-dtb-btn:hover{color:${t.fg.bright};}
+.vela-dtb-btn:hover .vela-dtb-hit{background:${t.hover};}
+.vela-dtb-btn[data-active='1']{color:${t.fg.bright};}
+.vela-dtb-btn[data-active='1'] .vela-dtb-hit{background:${t.active};}
 .vela-dtb-cell{position:relative;display:flex;align-items:center;justify-content:center;width:100%;height:30px;}
-.vela-dtb-icon{flex:none;width:26px;height:30px;display:flex;align-items:center;justify-content:center;background:transparent;border:none;color:inherit;cursor:pointer;padding:0;transition:color var(--vela-dur-fast) ease;}
-.vela-dtb-icon:hover{color:var(--vela-fg-bright);}
-.vela-dtb-cell[data-active='1'] .vela-dtb-icon{color:var(--vela-fg-bright);}
-.vela-dtb-cell[data-active='1'] .vela-dtb-icon .vela-dtb-hit{background:var(--vela-active);}
-.vela-dtb-arrow{position:absolute;right:1px;top:50%;transform:translateY(-50%);display:flex;align-items:center;justify-content:center;background:transparent;border:none;color:inherit;cursor:pointer;padding:0;opacity:0;pointer-events:none;transition:opacity var(--vela-dur-fast) ease,color var(--vela-dur-fast) ease;}
+.vela-dtb-icon{flex:none;width:26px;height:30px;display:flex;align-items:center;justify-content:center;background:transparent;border:none;color:inherit;cursor:pointer;padding:0;transition:color ${t.dur.fast} ease;}
+.vela-dtb-icon:hover{color:${t.fg.bright};}
+.vela-dtb-cell[data-active='1'] .vela-dtb-icon{color:${t.fg.bright};}
+.vela-dtb-cell[data-active='1'] .vela-dtb-icon .vela-dtb-hit{background:${t.active};}
+.vela-dtb-arrow{position:absolute;inset-inline-end:1px;top:50%;transform:translateY(-50%);display:flex;align-items:center;justify-content:center;background:transparent;border:none;color:inherit;cursor:pointer;padding:0;opacity:0;pointer-events:none;transition:opacity ${t.dur.fast} ease,color ${t.dur.fast} ease;}
 .vela-dtb-cell:hover .vela-dtb-arrow,.vela-dtb-icon:hover~.vela-dtb-arrow,.vela-dtb-cell.vela-open .vela-dtb-arrow{opacity:1;pointer-events:auto;}
-.vela-dtb-arrow:hover{color:var(--vela-fg-bright);}
-.vela-dtb-icon:hover .vela-dtb-hit,.vela-dtb-arrow:hover .vela-dtb-hit{background:var(--vela-hover);}
-.vela-dtb-cell.vela-open .vela-dtb-arrow .vela-dtb-hit{background:var(--vela-active);}
-.vela-dtb-cell.vela-open .vela-dtb-arrow:hover .vela-dtb-hit{background:var(--vela-hover);}
+.vela-dtb-arrow:hover{color:${t.fg.bright};}
+.vela-dtb-icon:hover .vela-dtb-hit,.vela-dtb-arrow:hover .vela-dtb-hit{background:${t.hover};}
+.vela-dtb-cell.vela-open .vela-dtb-arrow .vela-dtb-hit{background:${t.active};}
+.vela-dtb-cell.vela-open .vela-dtb-arrow:hover .vela-dtb-hit{background:${t.hover};}
 .vela-dtb-collapse{margin-top:auto;}
 .vela-dtb[data-collapsed='1']>*:not(.vela-dtb-collapse){display:none;}
 .vela-dtb[data-collapsed='1'] .vela-dtb-collapse .vela-dtb-hit{width:14px;}
-.vela-dtb-item{background:transparent;border:none;transition:background var(--vela-dur-fast) ease;}
-.vela-dtb-item:hover{background:var(--vela-hover-strong);}
-.vela-dtb-star{width:26px;height:22px;margin:-3px -5px -3px 0;padding:3px 5px;box-sizing:border-box;display:flex;align-items:center;justify-content:center;flex:none;opacity:0;color:inherit;border-radius:var(--vela-radius-sm);transition:opacity .1s ease,color .1s ease,background .1s ease;}
+.vela-dtb-item{background:transparent;border:none;transition:background ${t.dur.fast} ease;}
+.vela-dtb-item:hover{background:${t.hover.strong};}
+.vela-dtb-badge{width:24px;height:24px;padding:3px;box-sizing:border-box;display:flex;align-items:center;justify-content:center;flex:none;border-radius:${t.radius.md};background:${t.hover};border:1px solid ${t.border};color:${t.fg.muted};transition:background ${t.dur.fast} ease,border-color ${t.dur.fast} ease,color ${t.dur.fast} ease;}
+.vela-dtb-badge:empty{background:transparent;border-color:transparent;}
+.vela-dtb-badge svg{width:100%;height:100%;}
+.vela-dtb-item:hover .vela-dtb-badge:not(:empty){background:${t.active};color:${t.fg.bright};}
+.vela-dtb-item[data-selected='1'] .vela-dtb-badge:not(:empty){background:color-mix(in srgb,${t.fg.bright} 83%,${t.surface});border-color:color-mix(in srgb,${t.fg.bright} 40%,transparent);color:${t.surface};}
+.vela-dtb-star{width:26px;height:22px;margin:-3px -5px -3px 0;padding:3px 5px;box-sizing:border-box;display:flex;align-items:center;justify-content:center;flex:none;opacity:0;color:inherit;border-radius:${t.radius.sm};transition:opacity .1s ease,color .1s ease,background .1s ease;}
 .vela-dtb-star svg{width:16px;height:16px;}
 .vela-dtb-item:hover .vela-dtb-star{opacity:.55;}
-.vela-dtb-star:hover{opacity:1 !important;background:var(--vela-hover-strong);}
-.vela-dtb-star.vela-fav{opacity:.95;color:var(--vela-highlight);}
-/* Thin thumb-only scrollbar. Avoid scrollbar-width in Chromium — it disables ::-webkit-scrollbar. */
-@supports not selector(::-webkit-scrollbar){
-.vela-dtb-flyout{scrollbar-width:thin;scrollbar-color:var(--vela-scroll) transparent;}
-}
-.vela-dtb-flyout::-webkit-scrollbar{width:4px;}
-.vela-dtb-flyout::-webkit-scrollbar-button{display:none;width:0;height:0;}
-.vela-dtb-flyout::-webkit-scrollbar-track,.vela-dtb-flyout::-webkit-scrollbar-track-piece,.vela-dtb-flyout::-webkit-scrollbar-corner{background:transparent;}
-.vela-dtb-flyout::-webkit-scrollbar-thumb{background:var(--vela-scroll);border-radius:var(--vela-radius-sm);}
-.vela-dtb-flyout::-webkit-scrollbar-thumb:hover{background:var(--vela-fg-muted);}`;
+.vela-dtb-star:hover{opacity:1 !important;background:${t.hover.strong};}
+.vela-dtb-star.vela-fav{opacity:.95;color:${t.highlight};}
+}`;
 }
 
 const CURSOR_ICON = icon('cursor');
@@ -755,6 +864,8 @@ const SYNC_ICON = icon('pen-sync');
 const ERASER_ICON = icon('eraser');
 /** A right-pointing chevron for the group/magnet flyout arrow (beside the icon). */
 const ARROW_ICON = icon('chevron-right');
+/** A host group kept on the bar empty, registered without an icon of its own. */
+const EMPTY_GROUP_ICON = icon('plus');
 /** A check mark for the selected entry in a flyout (e.g. the current magnet strength). */
 const CHECK_ICON = icon('check');
 const STAR_ICON = icon('star');

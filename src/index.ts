@@ -4,7 +4,10 @@ export type { VelaDeps, RunIndicatorResult } from './Vela';
 export { RendererControl } from './core/RendererControl';
 // The second pulse behind time displays — share one between a host clock and
 // `chart.renderer.setWallClock` so the countdown chip never reads a different second.
-export { SecondClock, type WallClock } from './core/util/wall-clock';
+// A host clock display reads `clockCorrection.now()`, the time the chips use: the server's
+// time once `clockCorrection.setServerTimeSource` is given one, else this device's clock
+// corrected by what live candles prove about it.
+export { SecondClock, ClockCorrection, clockCorrection, type WallClock, type ServerTimeSource } from './core/util/wall-clock';
 export { NativeRenderer } from './renderers/native/NativeRenderer';
 // The drawing-toolbar VIEW as a standalone component — a workspace shell mounts ONE
 // shared bar (dock:'static') and routes it to the active chart's `chart.drawings`.
@@ -13,7 +16,14 @@ export type { ChartConfig, ChartStyle } from './renderers/native/core/chartConfi
 export { MultiProviderFeed } from './data/MultiProviderFeed';
 export { CachingDataFeed } from './data/CachingDataFeed';
 export { BarStore, sharedBarStore } from './data/BarStore';
-export { timeframeToMs } from './data/timeframe';
+export { timeframeToMs, parseTickTimeframe, isTickTimeframe, isVariableDurationTimeframe } from './data/timeframe';
+export {
+    registerSeriesAdapter,
+    unregisterSeriesAdapter,
+    seriesAdapters,
+    type SeriesAdapter,
+    type SeriesAdapterContext,
+} from './data/series-adapters';
 export { DataControl } from './core/DataControl';
 export { DrawingsControl } from './core/DrawingsControl';
 export { MarksControl } from './core/MarksControl';
@@ -31,7 +41,17 @@ export { lowerTimeframeTicks, barsToTicks } from './core/replayTicks';
 // Native indicators (core-computed, no scripting engine) — register a type, then chart.addNativeIndicator(type)
 export { registerNativeIndicator, unregisterNativeIndicator, getNativeIndicator, nativeIndicatorTypes, nativeIndicatorDescriptors } from './core/native-indicators';
 export type { NativeIndicator, NativeIndicatorContext, NativeIndicatorDescriptor, NativeIndicatorInfo, NativeIndicatorOutput } from './core/native-indicators';
-export { DARK_THEME, LIGHT_THEME, resolveTheme } from './core/theme';
+export { DARK_THEME, LIGHT_THEME, resolveTheme, registerTheme, registeredThemes, type RegisteredTheme } from './core/theme';
+export {
+    createTheme,
+    checkTheme,
+    type UiTheme,
+    type ThemeInput,
+    type ThemeSettings,
+    type CreateThemeOptions,
+    type ComponentSettings,
+    type TokenName,
+} from '@luxalgo/vela-ui/theme';
 export { TypedEventBus } from './core/events/EventBus';
 
 // User drawings (model + registry + persistence; renderer-agnostic)
@@ -51,6 +71,7 @@ export type {
     DrawingStyle,
     DrawingText,
     DrawingsDocument,
+    DrawingGroup,
     DrawingsOption,
     DrawingTypeMeta,
     ToolbarDefinition,
@@ -58,6 +79,7 @@ export type {
     SettingsSchema,
     SettingsField,
     Projector,
+    PriceSteps,
     SnapMode,
     DrawingIntent,
     DrawingMode,
@@ -79,6 +101,7 @@ export type {
     MarketSnapshot,
     VelaTheme,
     ThemeName,
+    ThemeId,
     ProviderName,
     RendererConstructor,
     RendererDisplayOptions,
@@ -88,8 +111,14 @@ export type {
     IntroAnimation,
     AddIndicatorOptions,
     SettingsVisibilityPolicy,
+    PriceAxisOptions,
+    PriceAxisTick,
+    PriceAxisTickContext,
+    PriceAxisTicksFn,
+    FreePanEvent,
+    FreePanTrigger,
 } from './core/options';
-export type { IndicatorHandle, IndicatorEventMap } from './core/IndicatorHandle';
+export type { CodeUpdateResult, IndicatorHandle, IndicatorEventMap } from './core/IndicatorHandle';
 export type { VelaEventMap } from './core/events/types';
 // The script-run surface: the `script:run` payload and what `chart.runScript()` resolves.
 export type { ScriptRun, ScriptRunCause, ScriptRunResult } from './core/script-run';
@@ -103,7 +132,9 @@ export type {
     AxisLongPressEvent,
     InputChangeEvent,
     VisibleRange,
+    VisibleRangeOptions,
     DataWindowReadout,
+    DrawingActionView,
     DataWindowGroup,
     DataWindowRow,
     DataWindowOHLC,

@@ -10,6 +10,7 @@
 // layer's render args every frame.
 import type { OHLCV } from '../../core/model/ohlcv';
 import type { VelaTheme } from '../../core/options';
+import type { Translator } from '../../core/i18n/types';
 import type { CoordinateSystem, PriceScale, PaneBounds } from './core/CoordinateSystem';
 
 /** Everything a layer needs to paint one frame. */
@@ -37,6 +38,9 @@ export interface RendererLayerArgs {
      *  that hover-test set `repaintOnCursor` on their definition so pointer moves repaint
      *  them (only data-tier frames repaint layers otherwise). */
     cursor: { x: number; y: number } | null;
+    /** The chart's translator: `i18n.t(msg(...))` for text a layer paints, and
+     *  `i18n.format` for its numbers and dates, in the chart's locale. */
+    i18n: Translator;
 }
 
 /** How a layer dims/slims the BASE painting under it (see
@@ -85,7 +89,8 @@ export interface RendererLayerInstance {
      * `basePainting: 'none'`. Called after `render` on every mounted layer that implements
      * it (chart-type and overlay alike); returning null (or omitting the method) is no
      * opinion. When several layers speak, each field keeps the strongest (smallest)
-     * request. Values are clamped by the renderer.
+     * request. Values are clamped by the renderer. Asked on data frames only: a pointer
+     * move that repaints a `repaintOnCursor` layer repaints no base, and does not ask.
      */
     modulateBase?(args: RendererLayerArgs): BasePaintingModulation | null;
     /** The renderer unmounted — release everything (the canvas itself is removed by the renderer). */
@@ -97,12 +102,16 @@ export interface RendererLayerDefinition {
     /** The layer id — also its native-data channel (`setNativeData(id, …)` / `id + '-pending'`). */
     id: string;
     /** Stacking: `'below-data'` = behind the candles (reveal-under styles); `'above-data'` =
-     *  over the candles, under the chrome/axes. Default `'above-data'`. A layer owned by a
+     *  over the candles, under the chrome/axes; `'top'` = over every other layer, including
+     *  the ones their indicator raised above the candles (readouts and legends that must
+     *  stay readable). Default `'above-data'`. A layer owned by a
      *  native indicator (its type equals the layer id) follows that indicator's z key in
-     *  the pane stacking instead (`seriesOrder` / the object tree), mounting in front.
+     *  the pane stacking instead (`seriesOrder` / the object tree): the placement then
+     *  only says where a NEW indicator starts — in front of the candles, or behind them
+     *  for `'below-data'` — and the user restacks it from there.
      *  Either way the gridlines stay BELOW every layer (they live on the backdrop canvas
      *  at the bottom of the pile) — no stacking puts a layer behind the grid. */
-    placement?: 'below-data' | 'above-data';
+    placement?: 'below-data' | 'above-data' | 'top';
     /** Repaint this layer when the pointer moves (hover hit-testing UIs). Off by default:
      *  pointer moves normally repaint only the crosshair overlay, not the layers. */
     repaintOnCursor?: boolean;

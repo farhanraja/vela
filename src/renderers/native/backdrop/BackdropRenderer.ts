@@ -1,8 +1,9 @@
 import type { VelaTheme } from '../../../core/options';
 import type { CoordinateSystem } from '../core/CoordinateSystem';
-import { percentScaleFor, type SceneGraph } from '../core/SceneGraph';
-import { paneAxisTicks, timeTicks } from '../chrome/ticks';
-import { tzOffsetMs } from '../chrome/tz';
+import type { SceneGraph } from '../core/SceneGraph';
+import { viewportTimeTicks } from '../chrome/ticks';
+import { PriceAxisTickSource } from '../chrome/priceAxisTicks';
+import { beginPlotFrame } from '../core/plotDirection';
 
 /** Clip one time-band rectangle to its permitted horizontal paint interval. */
 export function clipHighlightRect(x1: number, x2: number, left: number, right: number): { x: number; width: number } | null {
@@ -37,6 +38,9 @@ export class BackdropRenderer {
     private canvas: HTMLCanvasElement | null = null;
     private ctx: CanvasRenderingContext2D | null = null;
 
+    /** `axisTicks` is shared with the chrome layer, so gridlines and price labels agree. */
+    constructor(private readonly axisTicks = new PriceAxisTickSource()) {}
+
     mount(canvas: HTMLCanvasElement): void {
         this.canvas = canvas;
         this.ctx = canvas.getContext('2d');
@@ -55,7 +59,7 @@ export class BackdropRenderer {
         if (!ctx || !canvas) return;
 
         const dpr = coords.dpr;
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        beginPlotFrame(ctx, dpr);
         ctx.clearRect(0, 0, canvas.width / dpr, canvas.height / dpr);
 
         // Same gate as the geometry backend: no grid before data reaches the view.
@@ -107,10 +111,8 @@ export class BackdropRenderer {
         if (scene.showGrid && gridVert.visible) {
             ctx.globalAlpha = gridAlpha; // fade the grid out as a reveal-under style opens up
             ctx.strokeStyle = vertColor;
-            const tr = coords.visibleTimeRange();
-            const offset = tzOffsetMs((tr.from + tr.to) / 2, scene.timezone);
             ctx.beginPath();
-            for (const tick of timeTicks(tr.from, tr.to, 8, offset)) {
+            for (const tick of viewportTimeTicks(coords, scene.timezone)) {
                 const x = Math.round(coords.timeToX(tick.time)) + 0.5;
                 if (x < 0 || x > dataW) continue;
                 ctx.moveTo(x, 0);
@@ -122,9 +124,8 @@ export class BackdropRenderer {
             if (scene.showGrid && gridHorz.visible && !pane.collapsed) {
                 ctx.globalAlpha = gridAlpha; // fade horizontal gridlines so they don't show through fading candles
                 ctx.strokeStyle = horzColor;
-                const pct = percentScaleFor(scene, pane);
                 ctx.beginPath();
-                for (const t of paneAxisTicks(pane.scale, pane.bounds.height, pct, undefined, pane.axisFormat)) {
+                for (const t of this.axisTicks.ticksFor(scene, pane, coords)) {
                     const y = Math.round(coords.priceToY(t.price, pane.scale, pane.bounds)) + 0.5;
                     if (y < pane.bounds.top || y > pane.bounds.top + pane.bounds.height) continue;
                     ctx.moveTo(0, y);

@@ -14,6 +14,7 @@ const fullDoc: WorkspaceState = {
     timezone: 'Europe/Paris',
     favorites: ['trendline', 'hline'],
     timeframeFavorites: ['15', '60', 'D'],
+    drawingTools: { defaults: { trendline: { style: { lineColor: '#ff8800', lineWidth: 3 } } }, magnet: 'weak', stay: true },
     sync: { viewport: true, symbol: { c1: 'a', c2: 'a' }, crosshair: true, drawings: true, style: true },
     trackSizes: { '4': { cols: [1.4, 0.6], rows: [1, 1] } },
     panels: { open: 'objects', widths: { objects: 320 }, pinned: ['vendor.editor'] },
@@ -28,6 +29,8 @@ const fullDoc: WorkspaceState = {
             watermark: false,
             indicatorTitles: false,
             indicatorValues: false,
+            statuslineParts: { logo: true, name: true, market: false, ohlc: false, change: true },
+            scaleBeforeCompare: { mode: 'price', log: false },
             rendererConfig: { theme: 'dark', nested: { any: ['shape'] } },
             drawings: { version: 1, items: [{ type: 'trendline' }] },
             indicators: { manifest: ['EMA 20'], natives: ['volume'] },
@@ -135,6 +138,34 @@ describe('sanitizeState (the applyState gate)', () => {
         });
     });
 
+    it('restores a saved Linear Regression Curve as an LSMA and its Slope mode as a Linear Regression Slope', () => {
+        const doc = sanitizeState({
+            version: 1,
+            layout: '1',
+            charts: [
+                {
+                    id: 'c1',
+                    indicators: {
+                        natives: [
+                            'linear-regression',
+                            { type: 'linear-regression', inputs: { length: 50, lineColor: '#ffffff', source: 'HL2' }, hidden: true },
+                            { type: 'linear-regression', inputs: { mode: 'Slope' } },
+                            { type: 'linear-regression', inputs: { mode: 'Slope', length: 20, lineColor: '#ffffff' } },
+                        ],
+                        manifest: [],
+                    },
+                },
+            ],
+        });
+        // The curve kept its 100-bar default when saved, which LSMA's own default no longer is.
+        expect(doc!.charts[0]!.indicators!.natives).toEqual([
+            { type: 'lsma', inputs: { length: 100 } },
+            { type: 'lsma', inputs: { length: 50, neutralColor: '#ffffff', source: 'HL2' }, hidden: true },
+            'linear-regression-slope',
+            { type: 'linear-regression-slope', inputs: { length: 20, lineColor: '#ffffff' } },
+        ]);
+    });
+
     it('keeps a valid session value and drops anything else', () => {
         const doc = sanitizeState({
             version: 1,
@@ -219,6 +250,48 @@ describe('sanitizeState (the applyState gate)', () => {
             sync: { symbol: { c1: 'a', c2: 9 }, timeframe: { c1: 3 } },
         });
         expect(doc!.sync).toEqual({ symbol: { c1: 'a' } }); // timeframe record emptied → dropped
+    });
+
+    it('keeps the drawing tool preferences, dropping a bad magnet, a non-boolean stay and non-object entries', () => {
+        const doc = sanitizeState({
+            version: 1,
+            layout: '1',
+            charts: [],
+            drawingTools: { defaults: { trendline: { style: { lineColor: '#f00' } }, box: 'junk', hline: [1] }, magnet: 'sticky', stay: 'yes' },
+        });
+        expect(doc!.drawingTools).toEqual({ defaults: { trendline: { style: { lineColor: '#f00' } } } });
+        expect(sanitizeState({ version: 1, layout: '1', charts: [], drawingTools: { magnet: 1 } })!.drawingTools).toBeUndefined();
+        expect(sanitizeState({ version: 1, layout: '1', charts: [], drawingTools: 'junk' })!.drawingTools).toBeUndefined();
+    });
+
+    it('keeps the status line parts a chart was saved with, dropping unknown parts and non-boolean values', () => {
+        const doc = sanitizeState({
+            version: 1,
+            layout: '1',
+            charts: [
+                { id: 'c1', statuslineParts: { ohlc: false, change: false, market: 'no', volume: false } },
+                { id: 'c2', statuslineParts: { sparkline: true } },
+                { id: 'c3', statuslineParts: 'off' },
+            ],
+        });
+        expect(doc!.charts[0]).toEqual({ id: 'c1', statuslineParts: { ohlc: false, change: false } });
+        expect(doc!.charts[1]).toEqual({ id: 'c2' });
+        expect(doc!.charts[2]).toEqual({ id: 'c3' });
+    });
+
+    it('keeps the scale a chart returns to after its comparisons, dropping one that is not a mode and a log flag', () => {
+        const doc = sanitizeState({
+            version: 1,
+            layout: '1',
+            charts: [
+                { id: 'c1', scaleBeforeCompare: { mode: 'price', log: true, extra: 1 } },
+                { id: 'c2', scaleBeforeCompare: { mode: 'price' } },
+                { id: 'c3', scaleBeforeCompare: { mode: '', log: false } },
+                { id: 'c4', scaleBeforeCompare: 'price' },
+            ],
+        });
+        expect(doc!.charts[0]).toEqual({ id: 'c1', scaleBeforeCompare: { mode: 'price', log: true } });
+        expect(doc!.charts.slice(1)).toEqual([{ id: 'c2' }, { id: 'c3' }, { id: 'c4' }]);
     });
 
     it('filters shared favorites and per-chart display toggles by type', () => {

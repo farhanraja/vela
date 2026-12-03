@@ -7,21 +7,14 @@ import type { Unsubscribe } from '../core/util/types';
 import { ProviderRegistry, parseSymbol, type Resolved } from './ProviderRegistry';
 import { CachingDataFeed } from './CachingDataFeed';
 import { BarStore, sharedBarStore } from './BarStore';
+import { matchSeriesAdapter, type SeriesAdapter, type SeriesAdapterContext } from './series-adapters';
+import { isVariableDurationTimeframe } from './timeframe';
+import { DataUnavailableError, dataUnavailableMessage, isDataUnavailableError } from '../core/data-unavailable';
 
 
 /** (Reserved) cadence of a shared secondary-data poll fallback. */
 /** Retry cadence while a subscription's symbol is still unresolvable (index settling). */
 const RESOLVE_RETRY_MS = 500;
-
-/** Bar duration in ms for a timeframe (Pine resolution code or `1h`-style) — offline tick cadence. */
-function intervalMs(timeframe: string): number {
-    const map: Record<string, number> = {
-        '1m': 60_000, '3m': 180_000, '5m': 300_000, '15m': 900_000, '30m': 1_800_000,
-        '1h': 3_600_000, '2h': 7_200_000, '4h': 14_400_000, '1d': 86_400_000, '1w': 604_800_000, '1M': 2_592_000_000,
-        '1': 60_000, '5': 300_000, '15': 900_000, '30': 1_800_000, '60': 3_600_000, '240': 14_400_000, D: 86_400_000, W: 604_800_000, M: 2_592_000_000,
-    };
-    return map[timeframe] ?? 3_600_000;
-}
 
 /**
  * The default `MarketDataFeed`: a router over a registry of named `DataProvider`s.
@@ -39,15 +32,16 @@ export class MultiProviderFeed implements MarketDataFeed {
     private readonly cache: CachingDataFeed;
     /** The chart symbol's resolved provider — the default for bare secondary symbols. */
     private primaryProvider: string | null = null;
-    /** A copy of offline history, used to synthesize ticks for the `data` path. */
-    private liveBars: OHLCV[] = [];
     /** Sync-accessible symbol metadata, warmed by load()/symbolInfoFor (the engine reads it synchronously). */
     private readonly symInfoCache = new Map<string, { info: SymbolInfo; at: number }>();
     /** Requests in flight, keyed like the cache — every concurrent asker shares one round trip. */
     private readonly symInfoInflight = new Map<string, Promise<SymbolInfo | undefined>>();
 
     constructor(store: BarStore = sharedBarStore) {
-        this.cache = new CachingDataFeed(new RegistryFetchFeed(this.registry), store);
+        this.cache = new CachingDataFeed(
+            new RegistryFetchFeed(this.registry, (resolved) => this.fetchSymbolInfo(resolved)),
+            store,
+        );
     }
 
     // ── Registry surface (driven by chart.data / DataControl) ──────────────
@@ -173,10 +167,7 @@ export class MultiProviderFeed implements MarketDataFeed {
     // ── MarketDataFeed ─────────────────────────────────────────────────────
 
     async load(cfg: MarketConfig): Promise<OHLCV[]> {
-        if (cfg.data && cfg.data.length > 0) {
-            this.liveBars = cfg.data.map((b) => ({ ...b }));
-            return cfg.data;
-        }
+        if (cfg.data && cfg.data.length > 0) return cfg.data;
         const resolved = await this.registry.whenResolvable(rawSymbol(cfg), { default: this.primaryProvider });
         // The chart's provider FOLLOWS its market: after a switch to another venue, bare
         // secondary symbols and the metadata/capability probes must default to the venue now on
@@ -190,10 +181,7 @@ export class MultiProviderFeed implements MarketDataFeed {
 
     /** Progressive twin of {@link load} — same resolution, the cache streams the batches. */
     async loadProgressive(cfg: MarketConfig, onBatch: (bars: OHLCV[]) => void, opts?: { signal?: AbortSignal }): Promise<OHLCV[] | null> {
-        if (cfg.data && cfg.data.length > 0) {
-            this.liveBars = cfg.data.map((b) => ({ ...b }));
-            return cfg.data;
-        }
+        if (cfg.data && cfg.data.length > 0) return cfg.data;
         const resolved = await this.registry.whenResolvable(rawSymbol(cfg), { default: this.primaryProvider });
         this.primaryProvider = resolved.provider;
         this.prefetchSymbolInfo(resolved);
@@ -226,37 +214,13 @@ export class MultiProviderFeed implements MarketDataFeed {
         return this.cache.loadRange(canonical(cfg, resolved), range);
     }
 
+    /** Offline `data` has no source of ticks: the caller's bars are shown exactly as given,
+     *  and live updates need a registered provider that implements `subscribe`. */
     subscribe(cfg: MarketConfig, onBar: (bar: OHLCV) => void): Unsubscribe {
-        if (cfg.data && cfg.data.length > 0) return this.synthesizeTicks(cfg, onBar);
+        if (cfg.data && cfg.data.length > 0) return () => {};
         const resolved = this.registry.resolve(rawSymbol(cfg), { default: this.primaryProvider });
         if (!resolved) return () => {};
         return this.cache.subscribe(canonical(cfg, resolved), onBar);
-    }
-
-    /**
-     * Synthesize price-relative ticks for offline `data` runs (no network), so the
-     * forming-candle path is exercised at any price scale. Mirrors the bundled
-     * provider feed's offline behavior.
-     */
-    private synthesizeTicks(cfg: MarketConfig, onBar: (bar: OHLCV) => void): Unsubscribe {
-        if (this.liveBars.length === 0) return () => {};
-        const step = intervalMs(cfg.timeframe ?? '60');
-        const timer = setInterval(() => {
-            const bars = this.liveBars;
-            const forming = bars[bars.length - 1];
-            if (!forming) return;
-            const jitter = forming.close * 0.0015 * (Math.random() - 0.5) * 2; // ±0.15% of price
-            const close = Math.max(0, forming.close + jitter);
-            const updated: OHLCV = { ...forming, close, high: Math.max(forming.high, close), low: Math.min(forming.low, close) };
-            bars[bars.length - 1] = updated;
-            onBar(updated);
-            if (Math.random() < 0.12) {
-                const next: OHLCV = { time: updated.time + step, open: updated.close, high: updated.close, low: updated.close, close: updated.close, volume: 0 };
-                bars.push(next);
-                onBar(next);
-            }
-        }, 1000);
-        return () => clearInterval(timer);
     }
 }
 
@@ -288,48 +252,138 @@ function symKey(resolved: Resolved): string {
 
 /** How long a symbol-metadata answer stays fresh (see {@link MultiProviderFeed.fetchSymbolInfo}). */
 const SYMBOL_INFO_TTL_MS = 10 * 60_000;
+/**
+ * How long one live-poll fetch may take before that round is given up. A request that
+ * never settles (a half-open connection, a stalled upstream) must not stop the poll.
+ */
+const POLL_FETCH_TIMEOUT_MS = 10_000;
 
 /**
  * Call a provider's getBars defensively: a throwing provider yields an empty result + a
  * warning, never a rejected load. Keeps the initial fetch as fault-tolerant as the live
  * poll (which already swallows transient errors) — a bad symbol or network blip empties
- * the chart instead of rejecting the parked load.
+ * the chart instead of rejecting the parked load. The one exception is a PERMANENT refusal
+ * (a `DataUnavailableError`): it rejects, so the chart can stop asking and a script's
+ * secondary fetch can report it — read as empty, the series would be retried forever.
  */
 async function safeBars(provider: DataProvider, ticker: string, tf: string, range: BarRange): Promise<OHLCV[]> {
     try {
-        return await provider.getBars(ticker, tf, range);
+        return orderBars(await provider.getBars(ticker, tf, range), tf);
     } catch (e) {
+        if (isDataUnavailableError(e)) throw refusalOf(e, ticker, tf);
         console.warn(`[vela] data fetch failed for ${ticker} ${tf} — ${e instanceof Error ? e.message : String(e)}`);
         return [];
     }
 }
 
 /**
+ * A source's bars as the chart needs them: ascending by open-time, one bar per open-time
+ * (the later one wins). The cache, the engines and live merging all read the newest bar
+ * as the LAST one, so this holds the `getBars` contract at the boundary instead of
+ * trusting every source with it. Variable-duration series (tick bars) keep distinct bars
+ * that open in the same millisecond and collapse only a repeated `(time, seq)`. An
+ * already-ordered answer — the normal case — is returned as is after one linear check.
+ */
+function orderBars(bars: OHLCV[], tf: string): OHLCV[] {
+    const sameMsAllowed = isVariableDurationTimeframe(tf);
+    let ordered = true;
+    for (let i = 1; i < bars.length && ordered; i += 1) ordered = isAfter(bars[i]!, bars[i - 1]!, sameMsAllowed);
+    if (ordered) return bars;
+    const sorted = [...bars].sort((a, b) => a.time - b.time || (a.seq ?? 0) - (b.seq ?? 0));
+    const out: OHLCV[] = [];
+    for (const bar of sorted) {
+        const last = out[out.length - 1];
+        if (last && !isAfter(bar, last, sameMsAllowed)) out[out.length - 1] = bar;
+        else out.push(bar);
+    }
+    return out;
+}
+
+/** Whether `bar` may follow `prev` in an ordered series. */
+function isAfter(bar: OHLCV, prev: OHLCV, sameMsAllowed: boolean): boolean {
+    if (bar.time !== prev.time) return bar.time > prev.time;
+    if (!sameMsAllowed) return false;
+    return bar.seq === undefined || prev.seq === undefined || bar.seq > prev.seq;
+}
+
+/**
+ * A provider's refusal with the refused series filled in where it left them out, so the
+ * message a script ends up showing names what was asked. A message of the provider's own
+ * is kept as written.
+ */
+function refusalOf(e: DataUnavailableError, ticker: string, tf: string): DataUnavailableError {
+    if (e.symbol !== undefined && e.timeframe !== undefined) return e;
+    const details = { reason: e.reason, symbol: e.symbol ?? ticker, timeframe: e.timeframe ?? tf, finest: e.finest, default: e.default };
+    return new DataUnavailableError(details, e.message === dataUnavailableMessage(e) ? undefined : e.message);
+}
+
+async function safeAdapterBars(adapter: SeriesAdapter, ctx: SeriesAdapterContext, range: BarRange): Promise<OHLCV[]> {
+    try {
+        return orderBars(await adapter.getBars(ctx, range), ctx.timeframe);
+    } catch (e) {
+        if (isDataUnavailableError(e)) throw refusalOf(e, ctx.ticker, ctx.timeframe);
+        console.warn(`[vela] series adapter "${adapter.id}" fetch failed for ${ctx.ticker} ${ctx.timeframe} — ${e instanceof Error ? e.message : String(e)}`);
+        return [];
+    }
+}
+
+/**
  * The cache's inner feed: given a CANONICAL config (provider name + ticker already
- * resolved), look the provider up and call its neutral `getBars` / `subscribe`.
- * Live ticks use the provider's `subscribe` if it has one, else a generic 3s poll.
+ * resolved), look the provider up and call its neutral `getBars` / `subscribe` — or a
+ * matching registered {@link SeriesAdapter}. Live ticks use `subscribe` if present, else
+ * a generic 3s poll.
  */
 class RegistryFetchFeed implements MarketDataFeed {
-    constructor(private readonly registry: ProviderRegistry) {}
+    constructor(
+        private readonly registry: ProviderRegistry,
+        private readonly readSymbolInfo: (resolved: Resolved) => Promise<SymbolInfo | undefined>,
+    ) {}
+
+    private adapterContext(name: string, provider: DataProvider, ticker: string, timeframe: string, session?: string): SeriesAdapterContext {
+        return {
+            providerName: name,
+            provider,
+            ticker,
+            timeframe,
+            ...(session !== undefined ? { session } : {}),
+            symbolInfo: () => this.readSymbolInfo({ provider: name, ticker }),
+        };
+    }
 
     load(cfg: MarketConfig): Promise<OHLCV[]> {
         const { provider: name, ticker } = parseSymbol(cfg.symbol ?? '');
         const provider = this.registry.get(name ?? '');
         if (!provider) return Promise.resolve([]);
-        return safeBars(provider, ticker, cfg.timeframe ?? '60', { limit: cfg.bars ?? 500, session: cfg.session });
+        const tf = cfg.timeframe ?? '60';
+        const range: BarRange = { limit: cfg.bars ?? 500, session: cfg.session };
+        const adapter = matchSeriesAdapter(tf, provider, name ?? '');
+        if (adapter) return safeAdapterBars(adapter, this.adapterContext(name ?? '', provider, ticker, tf, cfg.session), range);
+        return safeBars(provider, ticker, tf, range);
     }
 
     async loadProgressive(cfg: MarketConfig, onBatch: (bars: OHLCV[]) => void, opts?: { signal?: AbortSignal }): Promise<OHLCV[] | null> {
         const { provider: name, ticker } = parseSymbol(cfg.symbol ?? '');
         const provider = this.registry.get(name ?? '');
         if (!provider) return [];
+        const tf = cfg.timeframe ?? '60';
+        // Series adapters own their own bar construction through `load` — never bypass them.
+        if (matchSeriesAdapter(tf, provider, name ?? '')) return null;
         if (!provider.getBarsProgressive) return null; // incapable — the caller keeps its own paths
         try {
-            return await provider.getBarsProgressive(ticker, cfg.timeframe ?? '60', { limit: cfg.bars ?? 500, session: cfg.session }, onBatch, opts);
+            const bars = await provider.getBarsProgressive(
+                ticker,
+                tf,
+                { limit: cfg.bars ?? 500, session: cfg.session },
+                (batch) => onBatch(orderBars(batch, tf)),
+                opts,
+            );
+            return orderBars(bars, tf);
         } catch (e) {
             // Same fault posture as `safeBars`: a throwing provider empties the chart,
-            // never rejects the load — batches already painted stay painted.
-            console.warn(`[vela] progressive fetch failed for ${ticker} ${cfg.timeframe ?? '60'} — ${e instanceof Error ? e.message : String(e)}`);
+            // never rejects the load — batches already painted stay painted. A permanent
+            // refusal rejects, as there.
+            if (isDataUnavailableError(e)) throw refusalOf(e, ticker, tf);
+            console.warn(`[vela] progressive fetch failed for ${ticker} ${tf} — ${e instanceof Error ? e.message : String(e)}`);
             return [];
         }
     }
@@ -338,7 +392,11 @@ class RegistryFetchFeed implements MarketDataFeed {
         const { provider: name, ticker } = parseSymbol(cfg.symbol ?? '');
         const provider = this.registry.get(name ?? '');
         if (!provider) return Promise.resolve([]);
-        return safeBars(provider, ticker, cfg.timeframe ?? '60', { ...range, session: cfg.session });
+        const tf = cfg.timeframe ?? '60';
+        const mergedRange: BarRange = { ...range, session: cfg.session };
+        const adapter = matchSeriesAdapter(tf, provider, name ?? '');
+        if (adapter) return safeAdapterBars(adapter, this.adapterContext(name ?? '', provider, ticker, tf, cfg.session), mergedRange);
+        return safeBars(provider, ticker, tf, mergedRange);
     }
 
     subscribe(cfg: MarketConfig, onBar: (bar: OHLCV) => void): Unsubscribe {
@@ -346,24 +404,50 @@ class RegistryFetchFeed implements MarketDataFeed {
         const provider = this.registry.get(name ?? '');
         if (!provider) return () => {};
         const tf = cfg.timeframe ?? '60';
+        const adapter = matchSeriesAdapter(tf, provider, name ?? '');
+        if (adapter) {
+            const ctx = this.adapterContext(name ?? '', provider, ticker, tf, cfg.session);
+            if (adapter.subscribe) return adapter.subscribe(ctx, onBar);
+            return this.poll(async () => orderBars(await adapter.getBars(ctx, { limit: 2, session: cfg.session }), tf), onBar);
+        }
         if (provider.subscribe) return provider.subscribe(ticker, tf, onBar, cfg.session ? { session: cfg.session } : undefined);
+        return this.poll(async () => orderBars(await provider.getBars(ticker, tf, { limit: 2, session: cfg.session }), tf), onBar);
+    }
 
+    private poll(fetchLatest: () => Promise<OHLCV[]>, onBar: (bar: OHLCV) => void): Unsubscribe {
         let stopped = false;
         let timer: ReturnType<typeof setTimeout> | null = null;
+        let fetchTimer: ReturnType<typeof setTimeout> | null = null;
         const poll = async (): Promise<void> => {
             if (stopped) return;
             try {
                 // Last two bars: the (possibly just-closed) previous bar and the forming
-                // one. onBar dedupes by time, so the older one is harmless.
-                const bars = await provider.getBars(ticker, tf, { limit: 2, session: cfg.session });
+                // one. onBar dedupes by time/seq, so the older one is harmless. A fetch
+                // that outlives the limit counts as a transient failure; whatever it
+                // settles with later is dropped, as the race has already settled.
+                const bars = await Promise.race([
+                    fetchLatest(),
+                    new Promise<never>((_, reject) => {
+                        fetchTimer = setTimeout(() => reject(new Error('live poll fetch timed out')), POLL_FETCH_TIMEOUT_MS);
+                    }),
+                ]).finally(() => {
+                    if (fetchTimer) clearTimeout(fetchTimer);
+                    fetchTimer = null;
+                });
                 // Re-check AFTER the await: an unsubscribe during the fetch (a market
                 // switch) must not push the OLD market's bars into the new series — on the
                 // same timeframe the forming bar shares its open time, so a stale bar would
                 // silently REPLACE the new market's forming candle.
                 if (stopped) return;
                 for (const b of bars) onBar(b);
-            } catch {
-                // transient error — keep polling
+            } catch (e) {
+                // A permanent refusal ends the poll: asking again every few seconds can
+                // only be refused again. Anything else is transient — keep polling.
+                if (isDataUnavailableError(e)) {
+                    console.warn(`[vela] live updates stopped — ${e.message}`);
+                    stopped = true;
+                    return;
+                }
             }
             if (!stopped) timer = setTimeout(() => void poll(), 3000);
         };
@@ -371,6 +455,7 @@ class RegistryFetchFeed implements MarketDataFeed {
         return () => {
             stopped = true;
             if (timer) clearTimeout(timer);
+            if (fetchTimer) clearTimeout(fetchTimer);
         };
     }
 }

@@ -1,7 +1,8 @@
 import type { Unsubscribe } from '../util/types';
 import { Drawing, type SerializedDrawing } from './Drawing';
-import { deserializeDrawing } from './registry';
-import { migrate, type DrawingsDocument, DRAWINGS_DOC_VERSION } from './document';
+import { reviveDrawing } from './registry';
+import { clonePlain, migrate, sanitizeGroups, type DrawingGroup, type DrawingsDocument, DRAWINGS_DOC_VERSION } from './document';
+import { sanitizeShowOn } from './visibility';
 
 /**
  * The single source of truth for a chart's user drawings. Owns identity + paint
@@ -11,6 +12,8 @@ import { migrate, type DrawingsDocument, DRAWINGS_DOC_VERSION } from './document
  */
 export class DrawingStore {
     private readonly byId = new Map<string, Drawing>();
+    /** The drawings' groups, always over drawings the store holds (see {@link setGroups}). */
+    private groupList: DrawingGroup[] = [];
     private seq = 0;
     private zCounter = 1;
     private readonly listeners = new Set<() => void>();
@@ -34,7 +37,10 @@ export class DrawingStore {
 
     remove(id: string): boolean {
         const ok = this.byId.delete(id);
-        if (ok) this.emit();
+        if (ok) {
+            this.pruneGroups();
+            this.emit();
+        }
         return ok;
     }
 
@@ -61,6 +67,7 @@ export class DrawingStore {
         if (patch.visible !== undefined) d.visible = patch.visible;
         if (patch.zIndex !== undefined) d.zIndex = patch.zIndex;
         if (patch.props !== undefined) d.applyProps(patch.props); // per-type extras (e.g. fib levels)
+        if ('showOn' in patch) d.showOn = sanitizeShowOn(patch.showOn); // present-but-undefined lifts the limit
         this.emit();
         return d;
     }
@@ -111,35 +118,79 @@ export class DrawingStore {
         }
     }
 
+    /** Remove every drawing and every group, the empty ones included. */
     clear(): void {
-        if (this.byId.size === 0) return;
+        if (this.byId.size === 0 && this.groupList.length === 0) return;
         this.byId.clear();
+        this.groupList = [];
         this.emit();
     }
 
-    serialize(): DrawingsDocument {
-        return { version: DRAWINGS_DOC_VERSION, drawings: this.all().map((d) => d.serialize()) };
+    /** The groups, as copies. */
+    groups(): DrawingGroup[] {
+        return clonePlain(this.groupList);
     }
 
-    /** Replace all drawings from a (validated) document. Unknown types are skipped. */
+    /** Replace the groups. Members that are not drawings here are left out. Returns whether
+     *  the groups changed. Groups only describe drawings, so no `onChange` fires. */
+    setGroups(groups: unknown): boolean {
+        const next = sanitizeGroups(groups, new Set(this.byId.keys()));
+        if (JSON.stringify(next) === JSON.stringify(this.groupList)) return false;
+        this.groupList = next;
+        return true;
+    }
+
+    serialize(): DrawingsDocument {
+        const doc: DrawingsDocument = { version: DRAWINGS_DOC_VERSION, drawings: this.all().map((d) => d.serialize()) };
+        if (this.groupList.length > 0) doc.groups = clonePlain(this.groupList);
+        return doc;
+    }
+
+    /** Replace all drawings from a (validated) document. A drawing of a type that is not
+     *  registered here is kept as a placeholder holding its record, never dropped: the
+     *  document it came from still saves whole. */
     load(doc: unknown): void {
         const valid = migrate(doc);
         this.byId.clear();
         this.seq = 0;
         this.zCounter = 1;
         for (const record of valid.drawings) {
-            const d = deserializeDrawing(record);
-            if (!d) continue; // unknown type → skip, don't crash
+            const d = reviveDrawing(record);
             this.byId.set(d.id, d);
             this.zCounter = Math.max(this.zCounter, d.zIndex) + 1;
             this.bumpSeqPast(d.id);
         }
+        this.groupList = sanitizeGroups(valid.groups, new Set(this.byId.keys()));
         this.emit();
+    }
+
+    /**
+     * The type registry changed: rebuild the drawings whose record now gives another class,
+     * so a placeholder becomes the real drawing once its type exists, a drawing whose type
+     * left becomes a placeholder, and a redefined type takes effect on the drawings already
+     * placed. A change that concerns none of the drawings rebuilds none. Returns whether any
+     * drawing was rebuilt.
+     */
+    refreshTypes(): boolean {
+        let rebuilt = false;
+        for (const [id, d] of this.byId) {
+            const next = reviveDrawing(d.serialize());
+            if (next.constructor === d.constructor) continue;
+            this.byId.set(id, next);
+            rebuilt = true;
+        }
+        if (rebuilt) this.emit();
+        return rebuilt;
     }
 
     onChange(cb: () => void): Unsubscribe {
         this.listeners.add(cb);
         return () => this.listeners.delete(cb);
+    }
+
+    /** Drop members that are gone, and the groups that held only them. */
+    private pruneGroups(): void {
+        if (this.groupList.length > 0) this.groupList = sanitizeGroups(this.groupList, new Set(this.byId.keys()));
     }
 
     /** Keep `nextId()` from colliding with a loaded `dw-N` id. */

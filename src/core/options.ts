@@ -4,6 +4,8 @@ import type { VisibleRange } from './ports/IChartRenderer';
 import type { InputValue } from './model/inputs';
 import type { IChartRenderer } from './ports/IChartRenderer';
 import type { DrawingsOption } from './drawings/toolbar';
+import type { LocalizationOptions } from './i18n/types';
+import type { ThemeSettings, UiTheme } from '@luxalgo/vela-ui/theme';
 
 /** A registered data-provider name (any string; matched case-insensitively). */
 export type ProviderName = string;
@@ -58,6 +60,9 @@ export interface MarketSwitch {
     session?: MarketSession;
     data?: OHLCV[];
     visibleRange?: VisibleRangePreset | VisibleRange;
+    /** Force a full in-place reload even when symbol/timeframe/session strings did not
+     *  change (for example after changing an external series adapter's parameters). */
+    force?: boolean;
 }
 
 /**
@@ -87,19 +92,30 @@ export interface VelaTheme {
     upColor: string;
     downColor: string;
     fontFamily: string;
+    /** The UI's settings beyond these colors: brand color, radius scale, font, any token,
+     *  component settings. The chrome builds its tokens from the colors and these. */
+    ui?: ThemeSettings;
 }
 
 export type ThemeName = 'dark' | 'light';
+
+/** A built-in theme's name, or the id of one added with `registerTheme`. */
+export type ThemeId = ThemeName | (string & {});
 
 /** A renderer **class** — Vela instantiates it with the resolved display options.
  *  Built-in default: `NativeRenderer`.
  *  from `'vela/renderers/lwc'` and pass it as `options.renderer`. */
 export type RendererConstructor = new (opts?: RendererDisplayOptions) => IChartRenderer;
 
-export interface VelaOptions extends MarketConfig {
+/** The chart's options. Its {@link LocalizationOptions} (`locale`, `direction`, `messages`,
+ *  `numberingSystem`, `hourCycle`, `weekStart`, `formatters`) change at runtime through
+ *  `chart.setLocale`. */
+export interface VelaOptions extends MarketConfig, LocalizationOptions {
     /** false = static history; true = history + live forming candle. */
     live?: boolean;
-    theme?: ThemeName | VelaTheme;
+    /** A built-in or registered theme by id, the chart's seven colors and font (with `ui`
+     *  settings), or a whole theme from `createTheme`. */
+    theme?: ThemeId | VelaTheme | UiTheme;
     height?: number | string;
     /** Rendering backend as a renderer **class** that Vela instantiates (with the
      *  resolved display options). Omit for the built-in native renderer (default); for
@@ -126,9 +142,11 @@ export interface VelaOptions extends MarketConfig {
     /** Neon glow/bloom intensity for line series (0 = off, ~0.6 = strong). WebGL2 only
      *  — the canvas2d backend ignores it. Default 0. */
     glow?: number;
-    /** Bullish candle body/wick color (native renderer). Defaults to the palette's bullish green. */
+    /** Bullish candle body/wick color (native renderer). Defaults to the theme's up color (the
+     *  palette's bullish green in the built-in themes), which a theme switch then follows. */
     upColor?: string;
-    /** Bearish candle body/wick color (native renderer). Defaults to the palette's bearish red. */
+    /** Bearish candle body/wick color (native renderer). Defaults to the theme's down color
+     *  (the palette's bearish red in the built-in themes), which a theme switch then follows. */
     downColor?: string;
     /** How the base price series is drawn (native renderer): candlestick / OHLC bars /
      *  line / area / baseline. Default `'candles'`. */
@@ -150,7 +168,82 @@ export interface VelaOptions extends MarketConfig {
      *  chart with `chart.renderer.listSettingsIds()`; the catalog is documented in
      *  docs/user/options.md. */
     settings?: SettingsVisibilityPolicy;
+    /** Price-axis customization (native renderer): `ticks` replaces the built-in tick
+     *  ladder of every pane's price axis — labels and horizontal gridlines together. */
+    priceAxis?: PriceAxisOptions;
+    /** Free panning (native renderer): unlock manual scaling on drag so one gesture pans
+     *  time and price together (`true` / `'drag'`, `'alt'`, `'shift'`, `'mod'`, or a custom
+     *  predicate; `false` by default). Seeds the runtime `freePan` feature and `priceScale.freePan`. */
+    freePan?: FreePanTrigger;
 }
+
+/** Pointer press state handed to a custom {@link FreePanTrigger} predicate. */
+export interface FreePanEvent {
+    readonly button: number;
+    readonly altKey: boolean;
+    readonly shiftKey: boolean;
+    readonly ctrlKey: boolean;
+    readonly metaKey: boolean;
+    readonly pointerType: string;
+}
+
+/** Which pointer gesture unlocks manual scaling to pan time and price together on an
+ *  auto-scaled pane: `true` / `'drag'` = plain primary drag, `'alt'` / `'shift'` /
+ *  `'mod'` = modifier + primary drag, or a predicate `(e: FreePanEvent) => boolean`
+ *  for any custom button or modifier chord. `false` = off. */
+export type FreePanTrigger = boolean | 'drag' | 'alt' | 'shift' | 'mod' | ((e: FreePanEvent) => boolean);
+
+/** Price-axis customization (see `VelaOptions.priceAxis`). */
+export interface PriceAxisOptions {
+    /** Supplies the ticks of each pane's price axis — the labels and the horizontal
+     *  gridlines both follow them. Called per pane when the pane's range, size or mode
+     *  changes. Returning `null`/`undefined` keeps the built-in ticks. Seeds the native
+     *  renderer's runtime `priceAxisTicks` feature; `null` (the default) = built-in ticks. */
+    ticks?: PriceAxisTicksFn | null;
+}
+
+/** One price-axis tick: a gridline at `price` and its axis label. */
+export interface PriceAxisTick {
+    /** Where the tick sits, in prices (also in percent/indexed mode). */
+    price: number;
+    /** The axis label, drawn as given. */
+    label: string;
+    /** true = emphasized (semibold), false = de-emphasized (muted), omitted = the regular label. */
+    major?: boolean;
+}
+
+/** What a {@link PriceAxisTicksFn} receives for one pane. */
+export interface PriceAxisTickContext {
+    /** The pane whose axis is being built. */
+    pane: { id: string; kind: 'price' | 'study' };
+    /** The pane's visible value range, in prices (also in percent/indexed mode). */
+    min: number;
+    /** Upper end of the visible range, in prices. */
+    max: number;
+    /** Whether the pane's scale is logarithmic. */
+    log: boolean;
+    /** Pane height in CSS px. */
+    height: number;
+    /** The mode the axis labels render in this frame. */
+    mode: 'price' | 'percent' | 'indexed';
+    /** The percent/indexed baseline price (undefined in price mode). */
+    baseline?: number;
+    /** The symbol's tick size, when known. */
+    mintick?: number;
+    /** The axis font size in px. */
+    fontSize: number;
+    /** A price's pane-relative y in CSS px (honours log and inverted scales). */
+    priceToY(price: number): number;
+    /** Vela's own ticks for this frame — return them, or a filtered/extended copy, to build on the default. */
+    defaults: readonly PriceAxisTick[];
+}
+
+/**
+ * Builds a pane's price-axis ticks. Return the ticks to draw (an empty array draws none),
+ * or `null`/`undefined` to keep the built-in ones. Entries with a non-finite `price` or a
+ * non-string `label` are dropped; a function that throws falls back to the built-in ticks.
+ */
+export type PriceAxisTicksFn = (ctx: PriceAxisTickContext) => readonly PriceAxisTick[] | null | undefined;
 
 /** Settings-dialog visibility policy (see `VelaOptions.settings`). */
 export interface SettingsVisibilityPolicy {
@@ -169,9 +262,9 @@ export interface AnimationConfig {
     /** Eased cursor-anchored wheel-zoom: the bar spacing glides toward each wheel notch's
      *  target instead of jumping. Default `true` ({@link ZOOM_EASE_DEFAULT_MS}). */
     zoom?: boolean | number;
-    /** Inertial/kinetic pan — the velocity a drag releases with decays over this
-     *  time-constant (a short, snappy glide by default; `false` stops dead). Default
-     *  `true` ({@link PAN_INERTIA_DEFAULT_MS}). */
+    /** Inertial/kinetic pan on touch — the velocity a finger flick releases with decays
+     *  over this time-constant (a short, snappy glide by default; `false` stops dead). A
+     *  mouse release always stops dead. Default `true` ({@link PAN_INERTIA_DEFAULT_MS}). */
     pan?: boolean | number;
     /** The programmatic scroll glide — the scroll-to-latest button, `chart.panBy`, the
      *  keyboard pan keys — easing the view toward its target at constant zoom. Default:
@@ -293,11 +386,16 @@ export type NativeBackend = 'auto' | 'canvas2d' | 'webgl2';
  *  A plugin chart type (registered via `vela/plugin`) adds its own id to this union
  *  volume-at-price (plus a right-edge visible-range profile); it needs the
  *  provider+symbol to expose trade data — without it, plain candles render.
+ *  `'linemarkers'` is the close line with a dot on each bar (when bars are spaced
+ *  enough to tell the dots apart), `'stepline'` holds each close flat until the next
+ *  bar, and `'columns'` draws a column per bar from the bottom of the pane up to its
+ *  close, up-colored when the close is at or above the previous close — the styles
+ *  that read best on series with one value per bar.
  *  `'heikinashi'` draws Heikin Ashi candles: a 1:1 display transform of the raw
  *  bars applied at the core's bar seam, so indicators compute on the same
  *  smoothed values the chart shows (raw data stays untouched underneath). */
 /** Built-in styles plus any id registered through the chart-type SDK (`registerChartType`). */
-export type PriceStyle = 'candles' | 'bars' | 'line' | 'area' | 'baseline' | 'heikinashi' | (string & {});
+export type PriceStyle = 'candles' | 'bars' | 'line' | 'linemarkers' | 'stepline' | 'area' | 'baseline' | 'columns' | 'heikinashi' | (string & {});
 
 /** Display options passed to a renderer at construction. */
 export interface RendererDisplayOptions {
@@ -315,6 +413,10 @@ export interface RendererDisplayOptions {
     upColor: string;
     downColor: string;
     priceStyle: PriceStyle;
+    /** Host price-axis ticks (`VelaOptions.priceAxis.ticks`); absent/null = built-in ticks. */
+    priceAxisTicks?: PriceAxisTicksFn | null;
+    /** Free panning (`VelaOptions.freePan`); absent = off. */
+    freePan?: FreePanTrigger;
 }
 
 /**
@@ -338,6 +440,10 @@ export interface PaneInfo {
     order: number;
     collapsed: boolean;
     maximized: boolean;
+    /** The pane's share of the plot height relative to the other panes (the price pane
+     *  defaults to 3, study panes to 1 on the native renderer). Absent on a renderer that
+     *  doesn't report pane sizes. */
+    heightWeight?: number;
     indicators: Array<{
         id: string;
         title: string;

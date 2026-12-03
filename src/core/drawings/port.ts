@@ -1,8 +1,9 @@
 import type { Unsubscribe } from '../util/types';
-import type { DrawingTypeKey, SerializedDrawing } from './Drawing';
+import type { DrawingReadoutRow, DrawingTypeKey, SerializedDrawing, SnapTarget } from './Drawing';
 import type { SnapMode } from './geometry';
 import type { DrawingSeriesGateway } from './series';
 import type { ToolbarDefinition } from './toolbar';
+import type { DrawingToolDefaults, DrawingToolTemplate } from './defaults';
 
 /**
  * The renderer-local drawing MODES beyond an armed tool: the transient measure ruler,
@@ -35,6 +36,10 @@ export type DrawingIntent =
     | { kind: 'settings'; id: string }
     | { kind: 'tool-finished'; type: DrawingTypeKey }
     | { kind: 'favorite'; type: DrawingTypeKey; on: boolean } // flyout star toggled
+    /** The settings panel saved the drawing's look as a named style for its tool. */
+    | { kind: 'template-save'; type: DrawingTypeKey; name: string; settings: DrawingToolDefaults }
+    /** The settings panel deleted one of a tool's saved styles. */
+    | { kind: 'template-remove'; type: DrawingTypeKey; name: string }
     // The renderer-local magnet / mode state changed (in-chart toolbar click, or a
     // mutual-exclusion side effect — arming a tool exits measure/eraser). The core
     // mirrors the value and re-emits it as a chart event; an equal value is a no-op,
@@ -53,7 +58,16 @@ export type DrawingIntent =
      *  One undo step. */
     | { kind: 'clone'; docs: SerializedDrawing[] }
     | { kind: 'copy'; ids: string[] }
-    | { kind: 'paste' };
+    | { kind: 'paste' }
+    /** The pointer moved onto a drawing, onto another part of it, or off the drawings
+     *  (`id` null). `part` is the named part under it, null over the plain body. */
+    | { kind: 'hover'; id: string | null; part: string | null }
+    /** A click (press and release, no drag) on a drawing, at a data point. */
+    | { kind: 'click'; id: string; part: string | null; time: number; price: number };
+
+/** A host's extra magnet targets: asked for the points and levels near a pointer position
+ *  while a drawing is placed or reshaped. */
+export type DrawingSnapSource = (query: { paneId: string; time: number; price: number }) => readonly SnapTarget[];
 
 /**
  * The interactive user-drawings surface a renderer optionally implements. Present
@@ -70,13 +84,18 @@ export interface IDrawingsRendererPort {
     syncDrawings(docs: readonly SerializedDrawing[]): void;
     /** Arm/disarm a tool (`null` = selection/idle, pan resumes). `lastStyle` is the
      *  tool's last-used style (if any) so the placement preview matches what will be
-     *  committed, rather than falling back to the type default. */
-    setActiveTool(type: DrawingTypeKey | null, lastStyle?: SerializedDrawing['style']): void;
+     *  committed, rather than falling back to the type default; `defaults` carries the
+     *  tool's whole remembered settings (style, text styling, per-type settings) for a
+     *  renderer that previews more than the style. */
+    setActiveTool(type: DrawingTypeKey | null, lastStyle?: SerializedDrawing['style'], defaults?: DrawingToolDefaults): void;
     /** Reflect which drawings are selected (drives handle painting); `[]` = none. */
     setSelection(ids: readonly string[]): void;
     /** Push the FAVORITE tool set (flyout stars + any favorites-driven UI). Optional —
      *  favorites still work headless without a renderer reflection. */
     setFavorites?(types: readonly DrawingTypeKey[]): void;
+    /** Push every tool's saved looks (the settings panel's style menu). Optional — the
+     *  styles still round-trip through the core without a renderer reflection. */
+    setToolTemplates?(map: Readonly<Partial<Record<DrawingTypeKey, DrawingToolTemplate[]>>>): void;
     /** Push per-tool shortcut hints — PRE-FORMATTED display strings (e.g. `'Alt+T'`)
      *  shown beside the tools in the toolbar flyouts. The host owns the keymap and the
      *  platform formatting; the renderer only displays. Optional. */
@@ -110,6 +129,19 @@ export interface IDrawingsRendererPort {
      * among themselves, on a layer of their own.
      */
     stackRange?(paneId: string): { front: number; back: number; price?: number };
+    /** Push the host's extra magnet targets (every source is asked on each snap). Optional —
+     *  a renderer without a magnet omits it. */
+    setSnapSources?(sources: readonly DrawingSnapSource[]): void;
+    /** The drawing under a plot pixel and the part of it there, or null. Optional. */
+    drawingAt?(x: number, y: number): { id: string; part: string | null } | null;
+    /** The drawing the pointer is over right now and the part of it there, or null. Optional. */
+    hoveredDrawing?(): { id: string; part: string | null } | null;
+    /** A drawing's price at a time, read from the instance the renderer paints (it holds the
+     *  results computed from the chart's bars). Optional — the core answers from the model
+     *  without it. */
+    drawingValueAt?(id: string, time: number): number | null;
+    /** The values a drawing reports, from the instance the renderer paints. Optional. */
+    drawingReadout?(id: string): DrawingReadoutRow[];
     /** The one channel up — create/edit/select/delete/settings/tool-finished. */
     onDrawingIntent(cb: (intent: DrawingIntent) => void): Unsubscribe;
 }

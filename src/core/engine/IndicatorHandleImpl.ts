@@ -1,4 +1,4 @@
-import type { IndicatorHandle, IndicatorEventMap } from '../IndicatorHandle';
+import type { CodeUpdateResult, IndicatorHandle, IndicatorEventMap } from '../IndicatorHandle';
 import type { InputSchema, InputValue } from '../model/inputs';
 import type { ContextSelect, EngineContextSnapshot } from '../ports/ScriptingEngine';
 import type { MoveTarget } from '../options';
@@ -11,7 +11,7 @@ export interface IndicatorController {
     inputValuesOf(id: string): Record<string, InputValue>;
     propValuesOf(id: string): Record<string, InputValue>;
     applyProps(id: string, values: Record<string, InputValue>): void;
-    updateCode(id: string, source: string): void;
+    updateCode(id: string, source: string): Promise<CodeUpdateResult>;
     removeIndicator(id: string): void;
     setVisible(id: string, visible: boolean): void;
     moveIndicator(id: string, target: MoveTarget): void;
@@ -26,6 +26,8 @@ export class IndicatorHandleImpl implements IndicatorHandle {
     source?: string;
     /** The native type (see {@link IndicatorHandle.nativeType}); undefined for scripts. */
     readonly nativeType?: string;
+    /** The resolved engine language (see {@link IndicatorHandle.language}); undefined for natives. */
+    readonly language?: string;
     private schema: InputSchema[] = [];
     private propsSchema: InputSchema[] = [];
     private visibleState = true;
@@ -37,11 +39,13 @@ export class IndicatorHandleImpl implements IndicatorHandle {
         private readonly controller: IndicatorController,
         source?: string,
         nativeType?: string,
+        language?: string,
     ) {
         this.id = id;
         this.title = title;
         if (source !== undefined) this.source = source;
         if (nativeType !== undefined) this.nativeType = nativeType;
+        if (language !== undefined) this.language = language;
     }
 
     get inputs(): readonly InputSchema[] {
@@ -80,8 +84,8 @@ export class IndicatorHandleImpl implements IndicatorHandle {
         this.controller.applyProps(this.id, values);
     }
 
-    updateCode(source: string): void {
-        this.controller.updateCode(this.id, source);
+    updateCode(source: string): Promise<CodeUpdateResult> {
+        return this.controller.updateCode(this.id, source);
     }
 
     setVisible(visible: boolean): void {

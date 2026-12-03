@@ -1,12 +1,28 @@
-import type { Drawing, Projector, DrawingStyle } from '../../../core/drawings';
-import { SegmentDrawing, FibRatios, RadialFib, FibSpiral, GannSquare, GANN_SQUARE_ARCS, DedekindTessellation, MachFigure, MeasureBox, PositionTool, PatternDrawing, CalloutBase, Callout, Comment, PriceNote, Signpost, Note, PriceLabel, ArrowMark, GlyphStamp, RegressionChannel, AnchoredVwap, FixedRangeVolumeProfile, Magnifier, magnifierTimeframeLabel, lineSegmentIntersection, effectiveFillColor, VALID_FILL, INVALID_FILL, DEFAULT_DRAWING_COLOR } from '../../../core/drawings';
+import type { Drawing, Projector, DrawingStyle, DrawingShape, PositionTrade } from '../../../core/drawings';
+import { isTransparentStrokeColor } from '../../../core/drawings/style';
+import { paintShapes } from './ShapePainter';
+import { createDrawing, shapeContext, reportDrawingError, usableShapes, MAX_EMBED_DEPTH, Box, SegmentDrawing, TrendLine, FibRatios, RadialFib, FibSpiral, GannSquare, GANN_SQUARE_ARCS, DedekindTessellation, MachFigure, MeasureBox, PositionTool, PatternDrawing, CalloutBase, Callout, Comment, PriceNote, Signpost, Note, PriceLabel, ArrowMark, GlyphStamp, RegressionChannel, AnchoredVwap, FixedRangeVolumeProfile, Magnifier, PriceActionZone, Liquidity, magnifierTimeframeLabel, lineSegmentIntersection, effectiveFillColor, VALID_FILL, INVALID_FILL, DEFAULT_DRAWING_COLOR } from '../../../core/drawings';
 import type { VelaTheme } from '../../../core/options';
 import { contrastColor, dashPattern, extendEndpoints, namedFontSize, labelLineHeight, TEXT_FRAME_INSET, TEXT_FRAME_RISE, uprightLineAngle } from '../../shared/drawing-geometry';
 import { BEARISH, BULLISH, NEUTRAL, SLATE, SLATE_DEEP } from '../../../core/palette';
-import { withAlpha } from '../../../core/color';
+import { toHex6, withAlpha } from '../../../core/color';
 import { barTransformFor } from '../../../core/price-styles/BarTransform';
 import type { OHLCV } from '../../../core/model/ohlcv';
 import { valueDecimals } from '../chrome/ticks';
+import { msg } from '../../../core/i18n/message';
+import { localizeNumberText, textOf } from '../../../core/i18n/text';
+import { englishTranslator } from '../../../core/i18n/translator';
+import type { MessageLike, Translator } from '../../../core/i18n/types';
+
+const TEXT = {
+    loading: msg('drawing.magnifier.loading', 'Loading…'),
+    noData: msg('drawing.magnifier.noData', 'No lower-timeframe data'),
+    tooWide: msg('drawing.magnifier.tooWide', 'Area too wide for this timeframe'),
+    noneLower: msg('drawing.magnifier.noneLower', 'No lower timeframe available'),
+    notLower: msg('drawing.magnifier.notLower', "Pick a timeframe lower than the chart's"),
+    noSource: msg('drawing.magnifier.noSource', 'No data source'),
+    infoLine: msg('drawing.infoline.measure', '{change} ({percent}%)  {count, plural, one {{bars} bar} other {{bars} bars}}'),
+};
 
 const HANDLE_RADIUS = 4.5; // px radius of the round drag handles
 /** Handle chrome is fixed (not the drawing's line color) so tools with atypical accents —
@@ -21,6 +37,16 @@ const BADGE_STROKE = SLATE;
 /** The frame a text label wears when it's the target: firm once clicked, a hint under the cursor.
  *  (Its box is the shared TEXT_FRAME inset/rise, so it coincides with the inline editor's border.) */
 const TEXT_FRAME_ALPHA = { selected: 0.3, hovered: 0.12 };
+/** How the magnifier inset paints each built-in price style (anything else: candles). */
+const MAGNIFIER_MODES: ReadonlyMap<string, 'bars' | 'line' | 'area'> = new Map([
+    ['bars', 'bars'],
+    ['line', 'line'],
+    ['linemarkers', 'line'],
+    ['stepline', 'line'],
+    ['baseline', 'line'],
+    ['area', 'area'],
+    ['columns', 'area'],
+]);
 
 /**
  * Paints user drawings onto the L1.5 canvas. The caller has already applied the DPR
@@ -35,6 +61,8 @@ const TEXT_FRAME_ALPHA = { selected: 0.3, hovered: 0.12 };
 export interface PaintTargets {
     selected?: ReadonlySet<string>;
     hovered?: string | null;
+    /** The named part of the hovered drawing under the pointer. */
+    hoverPart?: string | null;
     dragged?: string | null;
     mutedLabel?: string | null;
 }
@@ -50,9 +78,86 @@ export function handleIdsFor(targets: PaintTargets): ReadonlySet<string> {
     return ids;
 }
 
+/** The height of an axis tag, the same as the chart's own axis chips. */
+const AXIS_CHIP_H = 16;
+
+/** Images shapes paint, by source: loaded once per page, shared by every chart. */
+const IMAGES = new Map<string, { img: HTMLImageElement; ready: boolean; waiting: Set<() => void> }>();
+/** Sources kept at most: a tool that builds a new URL per frame must not grow this forever. */
+const MAX_IMAGES = 256;
+
+/** The image at `src` once loaded, else null. `onReady` is called when it lands; pass the
+ *  SAME function on every paint, so a painter waits once however many frames it painted. */
+function loadImage(src: string, onReady: () => void): CanvasImageSource | null {
+    let entry = IMAGES.get(src);
+    if (!entry) {
+        if (typeof Image === 'undefined') return null;
+        if (IMAGES.size >= MAX_IMAGES) IMAGES.delete(IMAGES.keys().next().value!);
+        const img = new Image();
+        const created = { img, ready: false, waiting: new Set<() => void>() };
+        entry = created;
+        IMAGES.set(src, created);
+        img.onload = () => {
+            created.ready = true;
+            for (const cb of created.waiting) cb();
+            created.waiting.clear();
+        };
+        // An image that cannot load is never painted, and nobody waits for it.
+        img.onerror = () => {
+            created.waiting.clear();
+            const shown = src.length > 120 ? `${src.slice(0, 120)}…` : src;
+            console.warn(`[vela] a drawing's image could not be loaded: ${shown} (an image from another origin must be served with CORS headers)`);
+        };
+        // Asked for with CORS, before the request goes out: an image from another origin
+        // painted without it taints the canvas for good, and the layer upload of the WebGL
+        // backend and the PNG export both throw from then on. One its server sends without
+        // `Access-Control-Allow-Origin` fails to load here instead.
+        img.crossOrigin = 'anonymous';
+        img.src = src;
+    }
+    if (entry.ready) return entry.img;
+    entry.waiting.add(onReady);
+    return null;
+}
+
 export class DrawingPainter {
     /** The current `paintAll` call's interaction state, visible to the per-type painters. */
     private targets: PaintTargets = {};
+    /** The drawing being painted is a placement ghost. */
+    private placing = false;
+    /** The shape lists of the frame being painted, by drawing instance, and the targets
+     *  object that frame was painted with (see `shapesOf`). */
+    private readonly frame = new Map<Drawing, DrawingShape[]>();
+    private frameTargets: PaintTargets | null = null;
+    /** The frame's interaction state as shape drawings read it (see `setTargets`). */
+    private shapeTargets: PaintTargets = {};
+    private embedDepth = 0;
+    /** Paint only the body of shape drawings: the layer is one under the series, and their
+     *  `front` shapes paint on the top layer instead. */
+    bodyOnly = false;
+    /** Called when an image a shape paints has loaded (the caller repaints). */
+    onAsset: (() => void) | null = null;
+    /** One function for this painter's whole life: what `loadImage` keeps while it waits. */
+    private readonly assetReady = (): void => this.onAsset?.();
+
+    /** The chart's translator, pushed by the controller: labels painted on drawings read in
+     *  its language and their numbers in its digits. */
+    i18n: Translator = englishTranslator();
+
+    private t(m: MessageLike, values?: Record<string, string | number>): string {
+        return textOf(this.i18n, m, values);
+    }
+
+    /** A price for a Price Label tag or a Price Note — decimals scaled to the magnitude,
+     *  with the locale's grouping. */
+    private priceTag(p: number): string {
+        return this.i18n.format.price(p, { decimals: valueDecimals(p), grouping: true, surface: 'drawing' });
+    }
+
+    /** ASCII number text (`0.618 (123.45)`) in the chart's digits and separators. */
+    private num(text: string): string {
+        return localizeNumberText(text, this.i18n);
+    }
 
     /** The chart's active series LOOK — style + resolved series colors — pushed by the
      *  controller before each paint. The magnifier's inset mirrors both: candles/bars/line/
@@ -75,14 +180,16 @@ export class DrawingPainter {
         proj: Projector,
         theme: VelaTheme,
         targets: PaintTargets = {},
+        /** `false` paints the bodies alone (a layer under the series: handles go on top). */
+        handles = true,
     ): void {
-        this.targets = targets;
+        this.setTargets(targets);
         for (const d of drawings) {
             if (!d.visible) continue;
             this.paintClipped(ctx, d, proj, () => this.paintOne(ctx, d, proj, theme));
         }
         this.targets = {};
-        this.paintHighlights(ctx, drawings, proj, handleIdsFor(targets));
+        if (handles) this.paintHighlights(ctx, drawings, proj, handleIdsFor(targets));
     }
 
     /** Selection handles alone, for drawings whose body was painted elsewhere: the ones sent
@@ -106,8 +213,12 @@ export class DrawingPainter {
         ctx.beginPath();
         ctx.rect(0, rect.top, proj.width, rect.height);
         ctx.clip();
-        paint();
-        ctx.restore();
+        // The clip must not outlive a paint that throws: every drawing after it would be cut.
+        try {
+            paint();
+        } finally {
+            ctx.restore();
+        }
     }
 
     /** Paint the in-progress drawing (during placing) at reduced opacity. */
@@ -121,7 +232,11 @@ export class DrawingPainter {
             // Outline only while dragging — the finished shape fetches series data, and a
             // placement preview must never kick fetches on every cursor move.
             this.paintMagnifierGhost(ctx, ghost, proj, theme);
-        } else this.paintOne(ctx, ghost, proj, theme);
+        } else {
+            this.placing = true;
+            this.paintOne(ctx, ghost, proj, theme);
+            this.placing = false;
+        }
         ctx.globalAlpha = 1;
     }
 
@@ -193,7 +308,172 @@ export class DrawingPainter {
         ctx.globalAlpha = 1;
     }
 
+    /**
+     * The shapes a drawing paints this frame, with the frame's interaction state and theme.
+     * One frame paints a drawing in up to three passes (its body, its front shapes, its axis
+     * tags), all with the same targets object: the list is built once for them. A ghost is
+     * never kept, since it is rebuilt on every pointer move.
+     */
+    private shapesOf(d: Drawing, proj: Projector, theme: VelaTheme): DrawingShape[] {
+        if (this.placing) return this.buildShapes(d, proj, theme);
+        if (this.frameTargets !== this.shapeTargets) {
+            this.frame.clear();
+            this.frameTargets = this.shapeTargets;
+        }
+        const kept = this.frame.get(d);
+        if (kept) return kept;
+        const shapes = this.buildShapes(d, proj, theme);
+        this.frame.set(d, shapes);
+        return shapes;
+    }
+
+    /** A tool whose `shapes()` throws paints nothing this frame, and a shape it returns in a
+     *  form the chart cannot draw is left out: the drawings after it, and the frames after
+     *  this one, are not its to break. */
+    private buildShapes(d: Drawing, proj: Projector, theme: VelaTheme): DrawingShape[] {
+        const t = this.shapeTargets;
+        const hovered = t.hovered === d.id;
+        try {
+            return usableShapes(
+                d.type,
+                d.shapes!(
+                    shapeContext(d.shapeData(proj), proj, {
+                        view: { selected: t.selected?.has(d.id) ?? false, hovered, part: hovered ? (t.hoverPart ?? null) : null, placing: this.placing },
+                        theme: { text: theme.textColor, background: theme.background, font: theme.fontFamily, up: theme.upColor, down: theme.downColor },
+                        price: (p) => this.i18n.format.price(p, { decimals: proj.priceDecimals?.(d.paneId) ?? valueDecimals(p), grouping: true, surface: 'drawing' }),
+                    }),
+                ),
+            );
+        } catch (err) {
+            reportDrawingError(d.type, 'shapes', err);
+            return [];
+        }
+    }
+
+    /** Set the frame's interaction state. The built-in painters read `targets`; on a layer
+     *  under the series they get none (their frames and handles belong on top), while a shape
+     *  drawing is still told whether it is selected or hovered, wherever its body paints. */
+    private setTargets(targets: PaintTargets): void {
+        this.shapeTargets = targets;
+        this.targets = this.bodyOnly ? {} : targets;
+    }
+
+    /** Paint a drawing that describes itself as shapes: the one branch every such type shares. */
+    private paintShapeList(ctx: CanvasRenderingContext2D, d: Drawing, proj: Projector, theme: VelaTheme, pass: 'all' | 'body' | 'front'): void {
+        paintShapes(ctx, this.shapesOf(d, proj, theme), {
+            style: d.style,
+            theme: { text: theme.textColor, background: theme.background, font: theme.fontFamily },
+            width: proj.width,
+            height: proj.height,
+            pass,
+            embedded: (s) => {
+                // A part that is itself a registered drawing; a type that embeds itself stops here.
+                if (this.embedDepth >= MAX_EMBED_DEPTH) return;
+                const child = createDrawing(s.type, { paneId: d.paneId, anchors: [...s.anchors], style: s.style as DrawingStyle | undefined, text: s.text, props: s.props });
+                if (!child) return;
+                this.embedDepth += 1;
+                try {
+                    this.paintOne(ctx, child, proj, theme);
+                } finally {
+                    this.embedDepth -= 1;
+                }
+            },
+            image: (src) => loadImage(src, this.assetReady),
+            failed: (err) => reportDrawingError(d.type, 'paint', err),
+        });
+    }
+
+    /** The `front` shapes of drawings whose body was painted under the series: they come
+     *  back on the top layer, so a label on a zone behind the candles still reads over them. */
+    paintFront(ctx: CanvasRenderingContext2D, drawings: readonly Drawing[], proj: Projector, theme: VelaTheme, targets: PaintTargets = {}): void {
+        this.setTargets(targets);
+        for (const d of drawings) {
+            if (!d.visible || typeof d.shapes !== 'function') continue;
+            this.paintClipped(ctx, d, proj, () => this.paintShapeList(ctx, d, proj, theme, 'front'));
+        }
+        this.targets = {};
+    }
+
+    /**
+     * The axis tags the visible drawings ask for: a chip in the price gutter at a price, or
+     * on the time strip at a time. They paint outside the plot, so they are drawn here and
+     * not with the shapes (which are clipped to their pane).
+     */
+    paintAxisTags(
+        ctx: CanvasRenderingContext2D,
+        drawings: readonly Drawing[],
+        proj: Projector,
+        theme: VelaTheme,
+        timeText: (time: number) => string,
+        targets: PaintTargets = {},
+    ): void {
+        this.setTargets(targets);
+        ctx.save();
+        ctx.font = `11px ${theme.fontFamily}`;
+        ctx.textBaseline = 'middle';
+        ctx.setLineDash([]);
+        for (const d of drawings) {
+            if (!d.visible || typeof d.shapes !== 'function') continue;
+            // A pane that is gone or hidden shows none of its drawings, tags included.
+            const rect = proj.paneRect ? proj.paneRect(d.paneId) : undefined;
+            if (rect === null || (rect && rect.height <= 0)) continue;
+            for (const s of this.shapesOf(d, proj, theme)) {
+                if (s.kind !== 'tag') continue;
+                const bg = s.color ?? d.style.lineColor;
+                if (s.axis === 'price') {
+                    const y = proj.yOf(s.value, d.paneId);
+                    if (y == null || (rect && (y < rect.top || y > rect.top + rect.height))) continue;
+                    const text = s.text ?? this.i18n.format.price(s.value, { decimals: proj.priceDecimals?.(d.paneId) ?? valueDecimals(s.value), grouping: true, surface: 'drawing' });
+                    this.axisChip(ctx, proj.width + 1, y - AXIS_CHIP_H / 2, text, bg, 'left');
+                } else {
+                    const x = proj.xOf(s.value);
+                    if (x < 0 || x > proj.width) continue;
+                    this.axisChip(ctx, x, proj.height + 1, s.text ?? timeText(s.value), bg, 'center');
+                }
+            }
+        }
+        ctx.restore();
+        this.targets = {};
+    }
+
+    private axisChip(ctx: CanvasRenderingContext2D, x: number, y: number, text: string, bg: string, align: 'left' | 'center'): void {
+        const w = ctx.measureText(text).width + 8;
+        const rx = align === 'left' ? x : x - w / 2;
+        ctx.fillStyle = bg;
+        ctx.fillRect(rx, y, w, AXIS_CHIP_H);
+        ctx.fillStyle = contrastColor(bg);
+        ctx.textAlign = 'center';
+        ctx.fillText(text, rx + w / 2, y + AXIS_CHIP_H / 2 + 1);
+    }
+
+    /** A hovered part's tip: a small plate beside the pointer, kept inside the plot. */
+    paintTip(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, theme: VelaTheme, width: number): void {
+        ctx.save();
+        ctx.font = `11px ${theme.fontFamily}`;
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = 'left';
+        ctx.setLineDash([]);
+        const w = ctx.measureText(text).width + 12;
+        const h = 20;
+        const left = Math.max(2, Math.min(x + 12, width - w - 2));
+        const top = Math.max(2, y - h - 8);
+        ctx.fillStyle = BADGE_FILL;
+        ctx.strokeStyle = BADGE_STROKE;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        roundRect(ctx, left, top, w, h, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = contrastColor(BADGE_FILL);
+        ctx.fillText(text, left + 6, top + h / 2 + 1);
+        ctx.restore();
+    }
+
     private paintOne(ctx: CanvasRenderingContext2D, d: Drawing, proj: Projector, theme: VelaTheme): void {
+        if (typeof d.shapes === 'function') {
+            this.paintShapeList(ctx, d, proj, theme, this.bodyOnly ? 'body' : 'all');
+            return;
+        }
         if (d.type === 'highlighter' && d instanceof SegmentDrawing) {
             this.paintHighlighter(ctx, d, proj);
             this.paintLabel(ctx, d, proj, theme);
@@ -276,6 +556,16 @@ export class DrawingPainter {
             this.paintMagnifier(ctx, d, proj, theme);
             return;
         }
+        if (d instanceof PriceActionZone) {
+            this.paintPriceZone(ctx, d, proj, theme);
+            this.paintLabel(ctx, d, proj, theme);
+            return;
+        }
+        if (d instanceof Liquidity) {
+            this.paintLiquidity(ctx, d, proj);
+            this.paintLabel(ctx, d, proj, theme);
+            return;
+        }
         if (d instanceof PatternDrawing) {
             this.paintPattern(ctx, d, proj, theme);
             return;
@@ -318,9 +608,11 @@ export class DrawingPainter {
             case 'arrow': {
                 const pts = d.handlePoints(proj);
                 if (pts.length < 2) return;
+                const ext = d instanceof TrendLine ? d.extension() : 'none';
+                const [ex1, ey1, ex2, ey2] = extendEndpoints(pts[0]![0], pts[0]![1], pts[1]![0], pts[1]![1], ext, proj.width, proj.height);
                 this.stroke(ctx, d.style, () => {
-                    ctx.moveTo(pts[0]![0], pts[0]![1]);
-                    ctx.lineTo(pts[1]![0], pts[1]![1]);
+                    ctx.moveTo(ex1, ey1);
+                    ctx.lineTo(ex2, ey2);
                 });
                 if (d.style.arrowRight) this.paintArrowhead(ctx, pts[0]!, pts[1]!, d.style);
                 if (d.style.arrowLeft) this.paintArrowhead(ctx, pts[1]!, pts[0]!, d.style);
@@ -440,6 +732,18 @@ export class DrawingPainter {
                     ctx.fillRect(x, y, w, h);
                     ctx.restore();
                 }
+                // The midline sits over the fill and under the label (painted after the shape).
+                // It breaks where the box's centered label sits, so the text reads clear of it.
+                const mid = d instanceof Box ? d.midline(proj) : null;
+                if (mid) {
+                    const gap = this.boxLabelGap(ctx, d, proj, theme, mid.y);
+                    this.stroke(ctx, { lineColor: mid.color, lineWidth: d.style.lineWidth, lineStyle: mid.lineStyle }, () => {
+                        for (const [from, to] of midlineSegments(mid.x1, mid.x2, gap)) {
+                            ctx.moveTo(from, mid.y);
+                            ctx.lineTo(to, mid.y);
+                        }
+                    });
+                }
                 this.applyStroke(ctx, d.style);
                 ctx.strokeRect(x, y, w, h);
                 ctx.setLineDash([]);
@@ -449,6 +753,25 @@ export class DrawingPainter {
                 break; // text has no geometry — its label is drawn below
         }
         this.paintLabel(ctx, d, proj, theme); // every drawing can carry an optional label
+    }
+
+    /** The span `[left, right]` a box's centered label covers on the row at `y`, padded so the
+     *  line stops just short of the text — null when the box has no label or the label doesn't
+     *  reach that row. Measured with the same font {@link paintLabel} draws it in. */
+    private boxLabelGap(ctx: CanvasRenderingContext2D, d: Drawing, proj: Projector, theme: VelaTheme, y: number): [number, number] | null {
+        const text = d.text;
+        if (!text || !text.value) return null;
+        const layout = labelLayout(d, proj);
+        if (!layout) return null;
+        const fs = namedFontSize(text.size);
+        const lines = text.value.split('\n');
+        if (y < layout.top || y > layout.top + labelLineHeight(fs) * lines.length) return null;
+        ctx.save();
+        ctx.font = `${text.bold ? 'bold ' : ''}${text.italic ? 'italic ' : ''}${fs}px ${theme.fontFamily}`;
+        const width = Math.max(...lines.map((line) => ctx.measureText(line).width));
+        ctx.restore();
+        const half = width / 2 + MIDLINE_LABEL_PAD;
+        return [layout.x - half, layout.x + half];
     }
 
     /** Draw a drawing's optional text label at a type-appropriate anchor (multi-line aware).
@@ -467,9 +790,21 @@ export class DrawingPainter {
         ctx.font = `${text.bold ? 'bold ' : ''}${text.italic ? 'italic ' : ''}${fs}px ${theme.fontFamily}`;
         ctx.textBaseline = 'top';
         ctx.textAlign = layout.align;
-        ctx.fillStyle = text.color ?? theme.textColor;
         const lh = labelLineHeight(fs);
         const lines = text.value.split('\n');
+        // A horizontal line's or ray's label stays whole on the chart: one beside a handle that
+        // scrolled off, or near an edge, slides back in rather than being cut off.
+        if (d.type === 'hline' || d.type === 'hray') layout.x = keepLabelInside(layout.x, layout.align, Math.max(...lines.map((l) => ctx.measureText(l).width)), proj.width);
+        // A halo in the chart background keeps the words readable where a line (its own, or
+        // another drawing's) runs through them. Free text and a box's centered label sit clear
+        // of any line and keep their plain look.
+        if (d.type !== 'text' && d.type !== 'box') {
+            ctx.lineJoin = 'round';
+            ctx.lineWidth = 3;
+            ctx.strokeStyle = theme.background;
+            lines.forEach((line, i) => ctx.strokeText(line, layout.x, layout.top + i * lh));
+        }
+        ctx.fillStyle = text.color ?? theme.textColor;
         lines.forEach((line, i) => ctx.fillText(line, layout.x, layout.top + i * lh));
         if (d.type === 'text') this.paintTextFrame(ctx, d.id, layout.x, layout.top, lines, fs, theme);
         ctx.restore();
@@ -516,7 +851,7 @@ export class DrawingPainter {
             ctx.fillStyle = l.color;
             ctx.font = numFont;
             ctx.textAlign = l.numberAlign;
-            ctx.fillText(l.numberText, l.numberX, l.numberY);
+            ctx.fillText(this.num(l.numberText), l.numberX, l.numberY);
             if (l.label) {
                 ctx.font = lblFont;
                 ctx.textAlign = 'center';
@@ -525,6 +860,80 @@ export class DrawingPainter {
         }
         ctx.textAlign = 'left';
         ctx.textBaseline = 'alphabetic';
+    }
+
+    /** Paint a price-action zone (fair value gap, order block): the box and its halfway line,
+     *  quieter once it has run its course, a dot where it stopped, and — once price flips it —
+     *  the dashed box it carries on as. With no zone under the anchor, a faint tick marks it. */
+    private paintPriceZone(ctx: CanvasRenderingContext2D, d: PriceActionZone, proj: Projector, theme: VelaTheme): void {
+        const z = d.zone(proj);
+        if (!z) {
+            const a = d.anchors[0];
+            if (!a) return;
+            const x = Math.round(proj.xOf(a.time)) + 0.5;
+            this.stroke(ctx, { lineColor: withAlpha(theme.textColor, 0.35), lineWidth: 1, lineStyle: 'dashed' }, () => {
+                ctx.moveTo(x, 0);
+                ctx.lineTo(x, proj.height);
+            });
+            return;
+        }
+        const h = z.yBottom - z.yTop;
+        const stroke = toHex6(z.fill, z.fill); // the fill's hue, opaque
+        ctx.save();
+        ctx.globalAlpha *= z.faded ? 0.6 : 1;
+        ctx.fillStyle = z.fill;
+        ctx.fillRect(z.x1, z.yTop, z.x2 - z.x1, h);
+        if (z.border) {
+            ctx.lineWidth = 1;
+            ctx.setLineDash([]);
+            ctx.strokeStyle = stroke;
+            ctx.strokeRect(Math.round(z.x1) + 0.5, Math.round(z.yTop) + 0.5, Math.round(z.x2 - z.x1), Math.round(h));
+        }
+        if (z.midY != null) {
+            const y = Math.round(z.midY) + 0.5;
+            this.stroke(ctx, { lineColor: stroke, lineWidth: 1, lineStyle: 'dashed' }, () => {
+                ctx.moveTo(z.x1, y);
+                ctx.lineTo(z.x2, y);
+            });
+        }
+        ctx.restore();
+        if (z.flip) {
+            const f = z.flip;
+            ctx.save();
+            ctx.fillStyle = f.fill;
+            ctx.fillRect(f.x1, z.yTop, f.x2 - f.x1, h);
+            ctx.lineWidth = 1;
+            ctx.strokeStyle = toHex6(f.fill, f.fill);
+            ctx.setLineDash([5, 4]);
+            ctx.strokeRect(Math.round(f.x1) + 0.5, Math.round(z.yTop) + 0.5, Math.round(f.x2 - f.x1), Math.round(h));
+            ctx.restore();
+        }
+        if (z.marker) {
+            ctx.beginPath();
+            ctx.arc(z.marker.x, z.marker.y, 3.5, 0, Math.PI * 2);
+            ctx.fillStyle = stroke;
+            ctx.fill();
+        }
+    }
+
+    /** Paint a liquidity level: the line to where it stopped, and a cross where it was swept. */
+    private paintLiquidity(ctx: CanvasRenderingContext2D, d: Liquidity, proj: Projector): void {
+        const l = d.line(proj);
+        if (!l) return;
+        const y = Math.round(l.y) + 0.5;
+        this.stroke(ctx, d.style, () => {
+            ctx.moveTo(l.x1, y);
+            ctx.lineTo(l.x2, y);
+        });
+        if (l.sweep) {
+            const { x, y: sy } = l.sweep;
+            this.stroke(ctx, { lineColor: d.style.lineColor, lineWidth: 1.75, lineStyle: 'solid' }, () => {
+                ctx.moveTo(x - 4, sy - 4);
+                ctx.lineTo(x + 4, sy + 4);
+                ctx.moveTo(x + 4, sy - 4);
+                ctx.lineTo(x - 4, sy + 4);
+            });
+        }
     }
 
     /** Paint a concentric-ring fib tool (circles / arcs / wedge): each enabled level as an arc of
@@ -685,7 +1094,7 @@ export class DrawingPainter {
         ctx.lineWidth = d.style.lineWidth;
         ctx.strokeRect(x, y, w, h);
         ctx.setLineDash([]);
-        const lines = d.measureLabel(proj);
+        const lines = d.measureLabel(proj, this.i18n);
         const fs = namedFontSize(d.text?.size ?? 'normal');
         ctx.fillStyle = d.text?.color ?? theme.textColor;
         ctx.font = `${fs}px ${theme.fontFamily}`;
@@ -693,7 +1102,13 @@ export class DrawingPainter {
         ctx.textBaseline = 'middle';
         const lh = Math.round(fs * 1.35);
         const startY = y + h / 2 - ((lines.length - 1) * lh) / 2;
-        lines.forEach((line, i) => ctx.fillText(line, x + w / 2, startY + i * lh));
+        const alpha = ctx.globalAlpha;
+        lines.forEach((line, i) => {
+            // the detail line under the headline reads quieter, in the drawing's own text color
+            ctx.globalAlpha = i === 0 ? alpha : alpha * 0.62;
+            ctx.fillText(line, x + w / 2, startY + i * lh);
+        });
+        ctx.globalAlpha = alpha;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'alphabetic';
     }
@@ -715,6 +1130,17 @@ export class DrawingPainter {
         };
         zone(ey, ty, d.profitColor); // reward
         zone(ey, sy, d.lossColor); // risk
+        const trade = d.trade(proj);
+        const progress = this.positionProgress(d, trade, proj, x1, x2, ey, sy, ty);
+        if (progress) {
+            // The stretch price has traveled since the fill: entry → current (or exit) price,
+            // fill bar → newest (or exit) bar, darker in the zone it sits in.
+            ctx.save();
+            ctx.globalAlpha = 0.32 * ctx.globalAlpha;
+            ctx.fillStyle = progress.color;
+            ctx.fillRect(progress.fx, Math.min(ey, progress.py), progress.px - progress.fx, Math.abs(progress.py - ey));
+            ctx.restore();
+        }
         const line = (y: number, color: string): void =>
             this.stroke(ctx, { ...d.style, lineColor: color }, () => {
                 ctx.moveTo(x1, y);
@@ -723,6 +1149,34 @@ export class DrawingPainter {
         line(ty, d.profitColor);
         line(sy, d.lossColor);
         line(ey, d.style.lineColor); // entry — accent
+        if (progress) {
+            ctx.save();
+            ctx.strokeStyle = d.text?.color ?? theme.textColor;
+            ctx.lineWidth = 1;
+            ctx.setLineDash([4, 3]);
+            ctx.beginPath();
+            ctx.moveTo(progress.fx, ey);
+            ctx.lineTo(progress.px, progress.py);
+            ctx.stroke();
+            if (trade.status === 'open' && progress.px < x2) {
+                // where price sits now, carried on to the box's right edge
+                ctx.globalAlpha = 0.5 * ctx.globalAlpha;
+                ctx.setLineDash([2, 3]);
+                ctx.beginPath();
+                ctx.moveTo(progress.px, progress.py);
+                ctx.lineTo(x2, progress.py);
+                ctx.stroke();
+            }
+            ctx.restore();
+            if (trade.status === 'closed') {
+                ctx.save();
+                ctx.fillStyle = progress.color;
+                ctx.beginPath();
+                ctx.arc(progress.px, progress.py, 3, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.restore();
+            }
+        }
         if (!d.showText) return;
         const fs = namedFontSize(d.text?.size ?? 'normal');
         ctx.fillStyle = d.text?.color ?? theme.textColor;
@@ -733,13 +1187,41 @@ export class DrawingPainter {
         // Header + loss/size stack above the box (whichever is shown alone takes the bottom
         // slot); target/stop % stay centered in their zones.
         const topY = Math.min(ey, sy, ty) - 9;
-        if (d.showHeader) ctx.fillText(d.headerLabel(), cx, d.showLossSize ? topY - Math.round(fs * 1.15) : topY);
+        if (d.showHeader) ctx.fillText(d.headerLabel(this.i18n, trade), cx, d.showLossSize ? topY - Math.round(fs * 1.15) : topY);
         ctx.font = `${Math.max(10, fs - 1)}px ${theme.fontFamily}`;
-        if (d.showLossSize) ctx.fillText(d.lossSizeLabel(), cx, topY);
-        if (d.showTargetLabel) ctx.fillText(d.targetLabel(), cx, (ey + ty) / 2);
-        if (d.showStopLabel) ctx.fillText(d.stopLabel(), cx, (ey + sy) / 2);
+        if (d.showLossSize) ctx.fillText(d.lossSizeLabel(this.i18n), cx, topY);
+        if (d.showTargetLabel) ctx.fillText(d.targetLabel(this.i18n), cx, (ey + ty) / 2);
+        if (d.showStopLabel) ctx.fillText(d.stopLabel(this.i18n), cx, (ey + sy) / 2);
         ctx.textAlign = 'left';
         ctx.textBaseline = 'alphabetic';
+    }
+
+    /** Pixel geometry of a filled position's progress: the fill bar's x (`fx`), the newest or
+     *  exit bar's x + price y (`px`, `py`), all kept inside the box, and the color of the zone
+     *  that price sits in. Null while the trade is pending or the span collapses. */
+    private positionProgress(
+        d: PositionTool,
+        trade: PositionTrade,
+        proj: Projector,
+        x1: number,
+        x2: number,
+        ey: number,
+        sy: number,
+        ty: number,
+    ): { fx: number; px: number; py: number; color: string } | null {
+        if (trade.status === 'pending') return null;
+        const endTime = trade.status === 'open' ? trade.lastTime : trade.exitTime;
+        const price = trade.status === 'open' ? trade.lastPrice : trade.exitPrice;
+        const y = proj.yOf(price, d.paneId);
+        if (y == null) return null;
+        const clampX = (x: number): number => Math.min(x2, Math.max(x1, x));
+        const fx = clampX(proj.xOf(trade.fillTime));
+        const px = clampX(proj.xOf(endTime));
+        const py = Math.min(Math.max(sy, ty), Math.max(Math.min(sy, ty), y));
+        if (px <= fx && Math.abs(py - ey) < 0.5) return null;
+        // same side of the entry as the target → in profit
+        const color = (py - ey) * (ty - ey) >= 0 ? d.profitColor : d.lossColor;
+        return { fx, px, py, color };
     }
 
     /** Paint a linear-regression channel: the two shaded bands (mid→upper, mid→lower), the three
@@ -849,13 +1331,13 @@ export class DrawingPainter {
         if (res && (res.state === 'ready' || res.state === 'loading') && seriesBars.length > 0) {
             // The inset mirrors the CHART's series look: bar-transform styles (Heikin Ashi,
             // and any registered type that declares one) transform the raw fetched bars;
-            // line/area/bars restyle the paint; unknown/custom styles fall back to candles.
+            // line/area/bars restyle the paint (the line family as a line, columns as the
+            // filled area they read as); unknown/custom styles fall back to candles.
             // Colors default to the main series' own; a user-picked color wins.
             const look = this.seriesLook;
             const transform = look.style !== 'candles' ? barTransformFor(look.style) : null;
             if (transform) seriesBars = transform.full(seriesBars as readonly OHLCV[]);
-            const mode: 'candles' | 'bars' | 'line' | 'area' =
-                look.style === 'bars' ? 'bars' : look.style === 'line' || look.style === 'baseline' ? 'line' : look.style === 'area' ? 'area' : 'candles';
+            const mode: 'candles' | 'bars' | 'line' | 'area' = MAGNIFIER_MODES.get(look.style) ?? 'candles';
             const halfPitch = (proj.xOf(from + chartMs) - proj.xOf(from)) / 2;
             ctx.save();
             ctx.beginPath();
@@ -870,17 +1352,17 @@ export class DrawingPainter {
         } else if (res) {
             const notice =
                 res.state === 'loading'
-                    ? 'Loading…'
+                    ? TEXT.loading
                     : res.state === 'ready'
-                      ? 'No lower-timeframe data'
+                      ? TEXT.noData
                       : res.reason === 'too-wide'
-                        ? 'Area too wide for this timeframe'
+                        ? TEXT.tooWide
                         : res.reason === 'none-lower'
-                          ? 'No lower timeframe available'
+                          ? TEXT.noneLower
                           : res.reason === 'not-lower'
-                            ? 'Pick a timeframe below the chart'
-                            : 'No data source';
-            this.paintMagnifierNotice(ctx, notice, x0, y0, w, h, theme);
+                            ? TEXT.notLower
+                            : TEXT.noSource;
+            this.paintMagnifierNotice(ctx, this.t(notice), x0, y0, w, h, theme);
         }
 
         // Border on top of the inset content. An unset border color means the theme's
@@ -899,7 +1381,7 @@ export class DrawingPainter {
         // live dropdown trigger — a caret marks it clickable, and its painted rect is stored
         // on the drawing for the interaction layer to hit-test.
         if (w > 44) {
-            const label = magnifierTimeframeLabel(res?.state === 'ready' || res?.state === 'loading' ? res.timeframe : d.magnifier.timeframe);
+            const label = this.t(magnifierTimeframeLabel(res?.state === 'ready' || res?.state === 'loading' ? res.timeframe : d.magnifier.timeframe));
             const chipH = 17;
             const gap = 4;
             const pane = proj.paneRect?.(d.paneId);
@@ -1115,7 +1597,7 @@ export class DrawingPainter {
 
         const w = d.style.lineWidth;
         const hLine = (show: boolean, color: string, style: DrawingStyle['lineStyle'], y: number | null): void => {
-            if (!show || y == null || isTransparent(color)) return;
+            if (!show || y == null || isTransparentStrokeColor(color)) return;
             this.stroke(ctx, { lineColor: color, lineWidth: w, lineStyle: style }, () => {
                 ctx.moveTo(L.x0, y);
                 ctx.lineTo(L.x1, y);
@@ -1170,7 +1652,7 @@ export class DrawingPainter {
     /** Stroke a connected polyline with a line style (dash + width + color). Skips fully-transparent
      *  colors so the default (hidden) band edges cost nothing. */
     private strokePolyline(ctx: CanvasRenderingContext2D, pts: ReadonlyArray<[number, number]>, style: DrawingStyle): void {
-        if (pts.length < 2 || isTransparent(style.lineColor)) return;
+        if (pts.length < 2 || isTransparentStrokeColor(style.lineColor)) return;
         this.stroke(ctx, style, () => {
             ctx.moveTo(pts[0]![0], pts[0]![1]);
             for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i]![0], pts[i]![1]);
@@ -1282,7 +1764,7 @@ export class DrawingPainter {
         const pts = d.handlePoints(proj);
         if (!pts.length) return;
         const [ax, ay] = pts[0]!;
-        const { lines, tw, lh } = this.measureText(ctx, d, theme, 'Note');
+        const { lines, tw, lh } = this.measureText(ctx, d, theme, this.t(d.placeholderText() ?? ''));
         const padX = 8;
         const padY = 5;
         this.paintTextPlate(ctx, d, theme, ax, ay, tw + padX * 2, lines.length * lh + padY * 2, lines, lh, padX, padY);
@@ -1296,7 +1778,7 @@ export class DrawingPainter {
         if (!p || !a) return;
         const [tx, ty] = p[0];
         const [cx, cy] = p[1];
-        const priceStr = formatPriceTag(a.price);
+        const priceStr = this.priceTag(a.price);
         const text = d.text;
         const fs = namedFontSize(text?.size ?? 'normal');
         ctx.font = `${text?.bold ? 'bold ' : ''}${text?.italic ? 'italic ' : ''}${fs}px ${theme.fontFamily}`;
@@ -1335,7 +1817,7 @@ export class DrawingPainter {
         if (!p) return;
         const [bx, by] = p[0];
         const [sx, sy] = p[1];
-        const { lines, tw, lh } = this.measureText(ctx, d, theme, 'Signpost');
+        const { lines, tw, lh } = this.measureText(ctx, d, theme, this.t(d.placeholderText() ?? ''));
         const padX = 9;
         const padY = 6;
         const w = tw + padX * 2;
@@ -1357,7 +1839,7 @@ export class DrawingPainter {
         const a = d.anchors[0];
         if (!pts.length || !a) return;
         const [ax, ay] = pts[0]!;
-        const priceStr = formatPriceTag(a.price);
+        const priceStr = this.priceTag(a.price);
         const text = d.text;
         const fs = namedFontSize(text?.size ?? 'normal');
         ctx.font = `${text?.bold ? 'bold ' : ''}${text?.italic ? 'italic ' : ''}${fs}px ${theme.fontFamily}`;
@@ -1446,7 +1928,7 @@ export class DrawingPainter {
             const ny = ((pts[i - 1]?.[1] ?? p[1]) + (pts[i + 1]?.[1] ?? p[1])) / 2;
             const above = p[1] <= ny; // a local peak → label above, a trough → below
             ctx.textBaseline = above ? 'bottom' : 'top';
-            ctx.fillText(lbl, p[0], above ? p[1] - 7 : p[1] + 7);
+            ctx.fillText(this.t(lbl), p[0], above ? p[1] - 7 : p[1] + 7);
         });
         if (d.legRatios()) {
             ctx.font = `11px ${theme.fontFamily}`;
@@ -1459,7 +1941,7 @@ export class DrawingPainter {
                 if (r == null || !a || !b) continue;
                 const ok = d.ratioOk(i); // green in-band / red out / theme color when no rule
                 ctx.fillStyle = ok === true ? VALID_FILL : ok === false ? INVALID_FILL : theme.textColor;
-                ctx.fillText(r.toFixed(3), (a[0] + b[0]) / 2 + 6, (a[1] + b[1]) / 2);
+                ctx.fillText(this.num(r.toFixed(3)), (a[0] + b[0]) / 2 + 6, (a[1] + b[1]) / 2);
             }
         }
         const name = d.patternName(); // harmonic name + ✓/✗ badge at the completion point (D)
@@ -1471,7 +1953,7 @@ export class DrawingPainter {
             ctx.fillStyle = valid === false ? INVALID_FILL : VALID_FILL;
             ctx.textAlign = 'center';
             ctx.textBaseline = above ? 'bottom' : 'top';
-            ctx.fillText(`${name} ${valid ? '✓' : '✗'}`, dPt[0], above ? dPt[1] - 22 : dPt[1] + 22);
+            ctx.fillText(`${this.t(name)} ${valid ? '✓' : '✗'}`, dPt[0], above ? dPt[1] - 22 : dPt[1] + 22);
         }
         ctx.textAlign = 'left';
         ctx.textBaseline = 'alphabetic';
@@ -1537,7 +2019,7 @@ export class DrawingPainter {
         const pct = a.price !== 0 ? (priceChange / a.price) * 100 : 0;
         const bars = proj.barsBetween ? Math.abs(Math.round(proj.barsBetween(a.time, b.time))) : 0;
         const sign = priceChange >= 0 ? '+' : '';
-        const txt = `${sign}${priceChange.toFixed(2)} (${sign}${pct.toFixed(2)}%)  ${bars} bars`;
+        const txt = this.t(TEXT.infoLine, { change: this.num(`${sign}${priceChange.toFixed(2)}`), percent: this.num(`${sign}${pct.toFixed(2)}`), count: bars, bars: this.num(String(bars)) });
         const mx = (x1 + x2) / 2;
         const my = (y1 + y2) / 2;
         ctx.font = '11px monospace';
@@ -1599,11 +2081,22 @@ export class DrawingPainter {
             ctx.arc(x1, y1, arcR, Math.min(0, end), Math.max(0, end));
             ctx.stroke();
         }
-        ctx.fillStyle = color;
+        // The readout sits on the side of the baseline the line leaves empty — under it for a
+        // rising line, over it for a falling one — so the line never runs through the digits.
+        const label = `${this.num(angleDeg.toFixed(1))}°`;
+        const lx = x1 + arcR + 6;
+        const ly = dy < 0 ? y1 + 14 : y1 - 6;
         ctx.font = `11px ${theme.fontFamily}`;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'alphabetic';
-        ctx.fillText(`${angleDeg.toFixed(1)}°`, x1 + arcR + 6, y1 + (dy < 0 ? -14 : 2));
+        ctx.save();
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = theme.background;
+        ctx.strokeText(label, lx, ly); // a halo in the plot's color keeps the digits legible over candles
+        ctx.restore();
+        ctx.fillStyle = color;
+        ctx.fillText(label, lx, ly);
     }
 
     /** Paint a fixed-size arrow marker as a filled glyph at its anchor. */
@@ -1686,21 +2179,6 @@ export class DrawingPainter {
     }
 }
 
-/** True when a color is fully transparent (8-digit hex `…00` or an `rgba(…,0)`) — so we can
- *  skip stroking hidden band edges entirely. */
-function isTransparent(color: string): boolean {
-    const c = color.trim().toLowerCase();
-    if (/^#[0-9a-f]{8}$/.test(c)) return c.endsWith('00');
-    const m = /rgba?\([^)]*,\s*([\d.]+)\s*\)$/.exec(c);
-    return m ? parseFloat(m[1]!) === 0 : false;
-}
-
-/** Format a price for a Price Label tag — decimals scaled to the magnitude, with grouping. */
-function formatPriceTag(p: number): string {
-    const d = valueDecimals(p);
-    return p.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
-}
-
 /** Begin a rounded-rectangle path (arcTo-based, no `ctx.roundRect` dependency). */
 function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
     const rr = Math.min(r, w / 2, h / 2);
@@ -1764,11 +2242,36 @@ function calloutBubblePath(
     ctx.closePath();
 }
 
+/** Space kept clear on each side of a box's label where its midline breaks around it, in px. */
+const MIDLINE_LABEL_PAD = 6;
+
+/** The pieces of the midline from `x1` to `x2` left once the label's `gap` is cut out of it
+ *  (the whole line without a gap; nothing of a side the gap swallows). */
+export function midlineSegments(x1: number, x2: number, gap: readonly [number, number] | null): Array<[number, number]> {
+    if (!gap || gap[1] <= x1 || gap[0] >= x2) return [[x1, x2]];
+    const pieces: Array<[number, number]> = [];
+    if (gap[0] > x1) pieces.push([x1, gap[0]]);
+    if (gap[1] < x2) pieces.push([gap[1], x2]);
+    return pieces;
+}
+
 /** Compact ratio text for Mach circle labels (trim trailing zeros). */
 function formatMachRatio(ratio: number): string {
     if (!Number.isFinite(ratio)) return '';
     const rounded = Math.round(ratio * 1000) / 1000;
     return Number.isInteger(rounded) ? String(rounded) : String(rounded);
+}
+
+/** Space a horizontal line's or ray's label keeps from the chart's sides, in px. */
+const LEVEL_LABEL_INSET = 8;
+
+/** Move a label's `x` (read with `align`) so a block `width` wide sits inside `[inset, plotWidth
+ *  − inset]`; when it is wider than that, it starts at the left inset. */
+export function keepLabelInside(x: number, align: CanvasTextAlign, width: number, plotWidth: number): number {
+    const start = align === 'center' ? x - width / 2 : align === 'right' || align === 'end' ? x - width : x;
+    const lo = LEVEL_LABEL_INSET;
+    const hi = Math.max(lo, plotWidth - LEVEL_LABEL_INSET - width);
+    return x + (Math.min(Math.max(start, lo), hi) - start);
 }
 
 /** Where a drawing's label paints. With `rotate`, the canvas is rotated by `angle`
@@ -1784,11 +2287,49 @@ function labelLayout(d: Drawing, proj: Projector): {
     const pts = d.handlePoints(proj);
     const lines = text.value.split('\n').length;
     const lh = labelLineHeight(namedFontSize(text.size));
+    if (d instanceof ArrowMark) {
+        const b = d.bounds(proj);
+        if (!b) return null;
+        const x = b.x + b.w / 2;
+        return d.type === 'arrowmarkdown'
+            ? { x, top: b.y - 4 - lh * lines, align: 'center' }
+            : { x, top: b.y + b.h + 4, align: 'center' };
+    }
     switch (d.type) {
         case 'text':
             return pts[0] ? { x: pts[0][0] + 2, top: pts[0][1] + 2, align: 'left' } : null;
         case 'hline':
-            return pts[0] ? { x: pts[0][0] + 8, top: pts[0][1] - 4 - lh * lines, align: 'left' } : null; // above the line
+        case 'hray': {
+            if (!pts[0]) return null;
+            const [ax, y] = pts[0];
+            // A ray that starts past the right edge shows nothing yet, so neither does its label.
+            if (d.type === 'hray' && ax >= proj.width) return null;
+            // `side` puts the label under the line instead of over it. `place` pins it to the
+            // left end, the middle or the right end of what shows of the line: a line spans the
+            // whole chart, a ray runs from its anchor (or the chart's left edge) to the right
+            // edge. A line's label without a `place` stays beside its handle, as it always has.
+            // The label flips to the other side when its own would cut it off at the pane's top
+            // or bottom and the other side has the room.
+            const blockH = lh * lines;
+            const above = y - 4 - blockH;
+            const below = y + 4;
+            const pane = proj.paneRect?.(d.paneId);
+            const fitsAbove = !pane || above >= pane.top;
+            const fitsBelow = !pane || below + blockH <= pane.top + pane.height;
+            const top = text.side === 'below' ? (fitsBelow || !fitsAbove ? below : above) : fitsAbove || !fitsBelow ? above : below;
+            const left = d.type === 'hline' ? 0 : Math.max(0, ax);
+            const right = proj.width;
+            switch (text.place ?? (d.type === 'hray' ? 'start' : undefined)) {
+                case 'start':
+                    return { x: left + LEVEL_LABEL_INSET, top, align: 'left' };
+                case 'middle':
+                    return { x: (left + right) / 2, top, align: 'center' };
+                case 'end':
+                    return { x: right - LEVEL_LABEL_INSET, top, align: 'right' };
+                default:
+                    return { x: ax + LEVEL_LABEL_INSET, top, align: 'left' };
+            }
+        }
         case 'trendline':
         case 'ray':
         case 'extendedline':
@@ -1797,11 +2338,15 @@ function labelLayout(d: Drawing, proj: Projector): {
             if (pts.length < 2) return null;
             const [x1, y1] = pts[0]!;
             const [x2, y2] = pts[1]!;
+            // `place` slides the label along the segment (from the first anchor's end), `side`
+            // puts it under the line instead of over it; both default to the original middle-over.
+            const t = text.place === 'start' ? 0.12 : text.place === 'end' ? 0.88 : 0.5;
+            const below = text.side === 'below';
             return {
                 x: 0,
-                top: -6 - lh * lines,
+                top: below ? 6 : -6 - lh * lines,
                 align: 'center',
-                rotate: { angle: uprightLineAngle(x1, y1, x2, y2), cx: (x1 + x2) / 2, cy: (y1 + y2) / 2 },
+                rotate: { angle: uprightLineAngle(x1, y1, x2, y2), cx: x1 + (x2 - x1) * t, cy: y1 + (y2 - y1) * t },
             };
         }
         case 'box': {

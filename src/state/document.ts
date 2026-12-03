@@ -59,6 +59,20 @@ export interface PanelsState {
     pinned?: string[];
 }
 
+/**
+ * The drawing tools' shared preferences — one set per shell, like the favorite stars:
+ * each tool's remembered settings (what its next drawing starts from), the magnet, and
+ * stay-in-drawing-mode. `defaults` maps a tool type to its settings and passes through
+ * opaquely; `drawings.setToolDefaults` validates each entry at restore time.
+ */
+export interface DrawingToolsState {
+    defaults?: Record<string, unknown>;
+    /** Each tool's saved looks — a list of `{ name, settings }`, by tool type. */
+    templates?: Record<string, unknown[]>;
+    magnet?: 'off' | 'weak' | 'strong';
+    stay?: boolean;
+}
+
 /** Per-chart (per-cell) state: the market, the display prefs, the content documents,
  *  and the indicator ledger. The widget's whole chart state is ONE of these. */
 export interface CellState {
@@ -80,6 +94,14 @@ export interface CellState {
     indicatorTitles?: boolean;
     /** Plot values beside the legend titles visibility — a per-chart display pref. */
     indicatorValues?: boolean;
+    /** The status line's segments, by part, as the settings dialog's Status line tab and
+     *  the status line's right-click menu leave them — a per-chart display pref. */
+    statuslineParts?: Partial<Record<'logo' | 'name' | 'market' | 'ohlc' | 'change', boolean>>;
+    /** The price scale the chart was on before a comparison sharing the percent scale
+     *  switched it to percent — what the axis returns to when the last such comparison
+     *  leaves. Present only while one holds the axis there; a chart that was already on a
+     *  percent or indexed scale never writes it, and its axis is left alone. */
+    scaleBeforeCompare?: { mode: string; log: boolean };
     /** The renderer's cosmetic config document (`renderer.getConfig()`). */
     rendererConfig?: unknown;
     /** The user-drawings document (`drawings.toJSON()`). */
@@ -130,6 +152,8 @@ export interface WorkspaceState {
     favorites?: string[];
     /** Favorite timeframes (the topbar's quick-switch chips) — a SHARED preference. */
     timeframeFavorites?: string[];
+    /** The drawing tools' remembered settings, magnet and stay mode — a SHARED preference. */
+    drawingTools?: DrawingToolsState;
     /** The docked side panels: which one is open, and the widths the user dragged. */
     panels?: PanelsState;
     /** Per-chart state, one entry per SLOT (a single `c1` entry for the widget).
@@ -196,6 +220,8 @@ export function sanitizeState(doc: unknown): WorkspaceState | null {
         const favs = d.timeframeFavorites.filter((f): f is string => typeof f === 'string');
         if (favs.length > 0) out.timeframeFavorites = favs;
     }
+    const tools = sanitizeDrawingTools(d.drawingTools);
+    if (tools) out.drawingTools = tools;
     const sync = sanitizeSync(d.sync);
     if (sync) out.sync = sync;
     const tracks = sanitizeTrackSizes(d.trackSizes);
@@ -221,6 +247,51 @@ function sanitizeExt(raw: unknown): Record<string, unknown> | null {
     return Object.keys(out).length > 0 ? out : null;
 }
 
+/** Shapes only: each remembered-settings entry must be an object (its contents are the
+ *  restoring chart's to validate); the magnet must be a known mode. */
+function sanitizeDrawingTools(raw: unknown): DrawingToolsState | null {
+    if (raw == null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const r = raw as Record<string, unknown>;
+    const out: DrawingToolsState = {};
+    if (r.defaults != null && typeof r.defaults === 'object' && !Array.isArray(r.defaults)) {
+        const defaults: Record<string, unknown> = {};
+        for (const [type, value] of Object.entries(r.defaults as Record<string, unknown>)) {
+            if (type.length > 0 && value != null && typeof value === 'object' && !Array.isArray(value)) defaults[type] = value;
+        }
+        if (Object.keys(defaults).length > 0) out.defaults = defaults;
+    }
+    if (r.templates != null && typeof r.templates === 'object' && !Array.isArray(r.templates)) {
+        const templates: Record<string, unknown[]> = {};
+        for (const [type, list] of Object.entries(r.templates as Record<string, unknown>)) {
+            if (type.length > 0 && Array.isArray(list) && list.length > 0) templates[type] = list;
+        }
+        if (Object.keys(templates).length > 0) out.templates = templates;
+    }
+    if (r.magnet === 'off' || r.magnet === 'weak' || r.magnet === 'strong') out.magnet = r.magnet;
+    if (typeof r.stay === 'boolean') out.stay = r.stay;
+    return Object.keys(out).length > 0 ? out : null;
+}
+
+/** A retired built-in native rewritten as the study that replaced it, so a saved chart
+ *  restores the same study instead of an unregistered type. The combined Linear
+ *  Regression (type `linear-regression`, a Curve/Slope `mode`) became two studies. */
+function successorNative(entry: PersistedNativeEntry): PersistedNativeEntry {
+    const type = typeof entry === 'string' ? entry : entry.type;
+    if (type !== 'linear-regression') return entry;
+    const hidden = typeof entry === 'object' && entry.hidden === true;
+    const { mode, lineColor, ...rest } = typeof entry === 'object' ? (entry.inputs ?? {}) : {};
+    const slope = mode === 'Slope';
+    const inputs: Record<string, unknown> = slope
+        ? { ...rest, ...(lineColor !== undefined ? { lineColor } : {}) }
+        : // Saved deltas omit the curve's 100-bar default, which the LSMA's default is not.
+          { length: 100, ...rest, ...(lineColor !== undefined ? { neutralColor: lineColor } : {}) };
+    const next = slope ? 'linear-regression-slope' : 'lsma';
+    const hasInputs = Object.keys(inputs).length > 0;
+    return hasInputs || hidden ? { type: next, ...(hasInputs ? { inputs } : {}), ...(hidden ? { hidden } : {}) } : next;
+}
+
+const STATUSLINE_PART_KEYS = ['logo', 'name', 'market', 'ohlc', 'change'] as const;
+
 function sanitizeCell(raw: unknown): CellState | null {
     if (raw == null || typeof raw !== 'object') return null;
     const c = raw as Record<string, unknown>;
@@ -235,6 +306,16 @@ function sanitizeCell(raw: unknown): CellState | null {
     if (typeof c.replayWatermark === 'boolean') out.replayWatermark = c.replayWatermark;
     if (typeof c.indicatorTitles === 'boolean') out.indicatorTitles = c.indicatorTitles;
     if (typeof c.indicatorValues === 'boolean') out.indicatorValues = c.indicatorValues;
+    if (c.statuslineParts != null && typeof c.statuslineParts === 'object') {
+        const bag = c.statuslineParts as Record<string, unknown>;
+        const parts: NonNullable<CellState['statuslineParts']> = {};
+        for (const key of STATUSLINE_PART_KEYS) if (typeof bag[key] === 'boolean') parts[key] = bag[key];
+        if (Object.keys(parts).length > 0) out.statuslineParts = parts;
+    }
+    if (c.scaleBeforeCompare != null && typeof c.scaleBeforeCompare === 'object') {
+        const { mode, log } = c.scaleBeforeCompare as Record<string, unknown>;
+        if (typeof mode === 'string' && mode && typeof log === 'boolean') out.scaleBeforeCompare = { mode, log };
+    }
     if (c.rendererConfig != null && typeof c.rendererConfig === 'object') out.rendererConfig = c.rendererConfig;
     if (c.drawings != null && typeof c.drawings === 'object') out.drawings = c.drawings;
     const ind = c.indicators as Record<string, unknown> | undefined;
@@ -267,7 +348,7 @@ function sanitizeCell(raw: unknown): CellState | null {
                       return [inputs || hidden ? { type: e.type, ...(inputs ? { inputs } : {}), ...(hidden ? { hidden } : {}) } : e.type];
                   }
                   return [];
-              })
+              }).map(successorNative)
             : [];
         out.indicators = { manifest, natives };
     }

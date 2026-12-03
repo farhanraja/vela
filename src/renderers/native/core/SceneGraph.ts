@@ -4,6 +4,7 @@ import type { VolumeLayerData, VpvrLayerData } from '../../../core/model/volume-
 import type { PaneKind } from '../../../core/model/scene';
 import type { IndicatorModel, PaneAxisBand } from '../../../core/model/indicator';
 import type { PriceStyle } from '../../../core/options';
+import type { ResolvedFormatters } from '../../../core/format/types';
 import type { PriceScale, PaneBounds } from './CoordinateSystem';
 import { type CandlePaintOverride, type ChartStyle, type CrosshairOverride, defaultChartStyle } from './chartConfig';
 import { defaultTradeMarkersState, type TradeMarkersState } from '../../shared/trade-markers';
@@ -164,21 +165,40 @@ export class SceneGraph {
      *  also shown, the two merge into one stacked block (countdown under the label);
      *  when either shows alone it's centered on the latest price level. */
     showCountdown = true;
+    /** Draw each indicator plot's latest value as a chip on its pane's price scale. */
+    showIndicatorValueLabels = true;
+    /** Draw each tagged plot's name in a tinted chip just inside the plot, beside its value chip. */
+    showIndicatorNameLabels = false;
+    /** True while the active series has variable bar durations (tick charts, etc.):
+     *  suppresses the wall-clock bar countdown, preserves same-millisecond bars, and
+     *  formats crosshair stamps with seconds. */
+    variableDuration = false;
     /** Logarithmic price scale on the price pane. */
     logScale = false;
     /** Inverted price axis on the price pane (high at the bottom). Study panes carry their own. */
     invertScale = false;
+    /** The price pane's autoscale fits the bars alone: indicator plots, their price lines
+     *  and Pine drawings paint where they fall instead of widening the window. */
+    scalePriceOnly = false;
     /** Exchange tick size for the active symbol (e.g. 0.01), when known. Drives the
      *  price-axis decimals — the instrument's true precision instead of the zoom-derived
      *  formula. Undefined until symbol metadata loads (the formula is the fallback). */
     priceMintick: number | undefined = undefined;
+    /** Active symbol's short display name (bare ticker, e.g. `'AAPL'`), shown beside the
+     *  main last-price chip when compared instruments are also labeled on the price axis. */
+    symbolName: string | undefined = undefined;
     /** Price-axis mode on the price pane: `'price'` (absolute) or `'percent'` (change
      *  vs `percentBaseline`). Gridlines, axis labels and crosshair chip all follow it. */
     scaleMode: ScaleMode = 'price';
     /** Reference price for percent mode (first visible bar's close); recomputed per frame. */
     percentBaseline = 0;
+    /** Per-model visible percent baseline for `percentBaseline: 'own'` models (recomputed per frame). */
+    readonly modelPercentBaselines = new Map<string, number>();
     /** IANA time zone for the time axis + crosshair/data-window stamps (`'UTC'` default). */
     timezone = 'UTC';
+    /** The chart's formatters (`chart.i18n.format`) for axis labels, chips and readouts;
+     *  undefined = the built-in English formatting (a renderer driven without a chart). */
+    format: ResolvedFormatters | undefined = undefined;
     /** Draw the background gridlines (price + time). Master toggle (`gridlines`
      *  feature); per-axis visibility + colors live in `style.gridVert`/`gridHorz`. */
     showGrid = true;
@@ -284,11 +304,24 @@ export class SceneGraph {
         this.indicatorScales.delete(id);
     }
 
-    /** The price window a model renders on: its own scale when merged (`ownScale`), else the pane's. */
+    /** The price window a model renders on: its own scale when merged (`ownScale`), an
+     *  affine-rebased window when `percentBaseline === 'own'` in percent/indexed mode so its
+     *  first visible bar aligns with the pane's 0% / 100 baseline, else the pane's master scale. */
     scaleFor(model: IndicatorModel, pane: PaneNode): PriceScale {
         if (model.ownScale === true) {
             const s = this.indicatorScales.get(model.id);
             if (s) return s.scale;
+        }
+        if (model.percentBaseline === 'own') {
+            const pct = percentScaleFor(this, pane);
+            const ownBase = this.modelPercentBaselines.get(model.id);
+            if (pct && ownBase != null && Number.isFinite(ownBase) && ownBase !== 0) {
+                const ratio = ownBase / pct.baseline;
+                if (ratio < 0) {
+                    return { ...pane.scale, min: pane.scale.max * ratio, max: pane.scale.min * ratio, invert: !pane.scale.invert };
+                }
+                return { ...pane.scale, min: pane.scale.min * ratio, max: pane.scale.max * ratio };
+            }
         }
         return pane.scale;
     }
@@ -369,9 +402,12 @@ export class SceneGraph {
         this.seriesZ.set(id, z);
     }
 
-    /** Snapshot of the current ordering for a UI/read API: `{ id, z }` sorted by z. */
+    /** Snapshot of the current ordering for a UI/read API: `{ id, z }` back to front, in the
+     *  order the indicators paint — on a shared key, mount order (see `orderedIndicatorsForPane`). */
     indicatorZOrder(): Array<{ id: string; z: number }> {
-        return [...this.seriesZ.entries()].map(([id, z]) => ({ id, z })).sort((a, b) => a.z - b.z);
+        const mounted = new Map([...this.indicators.keys()].map((id, i) => [id, i]));
+        const at = (id: string): number => mounted.get(id) ?? Number.MAX_SAFE_INTEGER;
+        return [...this.seriesZ.entries()].map(([id, z]) => ({ id, z })).sort((a, b) => a.z - b.z || at(a.id) - at(b.id));
     }
 
     /** The pane's series z keys (each indicator, plus the candles on the price pane), sorted
@@ -405,16 +441,19 @@ export class SceneGraph {
         return min;
     }
 
-    ensurePane(id: string, kind: PaneKind, order: number, heightWeight: number): PaneNode {
+    /** Create the pane, or update an existing one in place. Without `heightWeight` an existing
+     *  pane keeps its weight (a user resize survives other indicators mounting onto it) and a
+     *  new one gets the default: 3 for the price pane, 1 for a study pane. */
+    ensurePane(id: string, kind: PaneKind, order: number, heightWeight?: number): PaneNode {
         this.orderedCache = null; // order/membership may change
         const existing = this.panes.get(id);
         if (existing) {
             existing.order = order;
-            existing.heightWeight = heightWeight;
+            if (heightWeight !== undefined) existing.heightWeight = heightWeight;
             existing.kind = kind;
             return existing;
         }
-        const pane: PaneNode = { id, kind, order, heightWeight, bounds: { top: 0, height: 0 }, scale: { min: 0, max: 1 }, scaleTarget: { min: 0, max: 1 }, initialized: false, manualScale: null, collapsed: false, percentBaseline: 0 };
+        const pane: PaneNode = { id, kind, order, heightWeight: heightWeight ?? (kind === 'price' ? 3 : 1), bounds: { top: 0, height: 0 }, scale: { min: 0, max: 1 }, scaleTarget: { min: 0, max: 1 }, initialized: false, manualScale: null, collapsed: false, percentBaseline: 0 };
         this.panes.set(id, pane);
         return pane;
     }
@@ -456,4 +495,20 @@ export function percentScaleFor(scene: SceneGraph, pane: PaneNode): PctScale | u
     const baseline = pane.percentBaseline;
     if (!Number.isFinite(baseline) || baseline === 0) return undefined;
     return { baseline, indexed: mode === 'indexed' };
+}
+
+/** Percent/indexed descriptor for ONE model on `pane`: own-scale models keep absolute values;
+ *  `percentBaseline: 'own'` models use their own first visible value; others share the pane's. */
+export function percentScaleForModel(scene: SceneGraph, pane: PaneNode, model: IndicatorModel): PctScale | undefined {
+    if (model.ownScale === true) return undefined;
+    const pct = percentScaleFor(scene, pane);
+    if (!pct) return undefined;
+    if (model.percentBaseline === 'own') {
+        const ownBase = scene.modelPercentBaselines.get(model.id);
+        if (ownBase != null && Number.isFinite(ownBase) && ownBase !== 0) {
+            return { baseline: ownBase, indexed: pct.indexed };
+        }
+        return undefined;
+    }
+    return pct;
 }

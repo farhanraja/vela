@@ -2,6 +2,19 @@ import type { CoordinateSystem } from './CoordinateSystem';
 import type { ViewportState } from './ViewportState';
 import { clampBarSpacing } from './ViewportState';
 import type { SnapMode } from '../../../core/drawings';
+import type { FreePanEvent, FreePanTrigger } from '../../../core/options';
+
+/** Whether `e` satisfies the configured {@link FreePanTrigger} (mouse/pen only; touch stays a time pan). */
+export function matchesFreePan(trigger: FreePanTrigger, e: FreePanEvent): boolean {
+    if (!trigger || e.pointerType === 'touch') return false;
+    if (typeof trigger === 'function') return Boolean(trigger(e));
+    if (e.button !== 0) return false;
+    if (trigger === true || trigger === 'drag') return !e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey;
+    if (trigger === 'alt') return e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey;
+    if (trigger === 'shift') return e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey;
+    if (trigger === 'mod') return (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey;
+    return false;
+}
 
 export interface InputControllerDeps {
     getCoords(): CoordinateSystem;
@@ -19,8 +32,8 @@ export interface InputControllerDeps {
     /** Rescale the grabbed pane vertically by the TOTAL pixel drag (down ⇒ zoom out / compress). */
     priceScaleBy(dyTotal: number): void;
     /** Grab inside the data area at pixel `y` — returns true when vertical price-panning is
-     *  enabled for that pane (i.e. it is already in manual-scale mode). */
-    beginPricePan(y: number): boolean;
+     *  enabled for that pane (already manual, or `unlock` freezes its visible window first). */
+    beginPricePan(y: number, unlock?: boolean): boolean;
     /** Pan the grabbed pane's price window by the TOTAL pixel drag (down ⇒ show lower prices). */
     pricePanBy(dyTotal: number): void;
     /** Double-click on the price axis → re-enable autoscale for the pane/column at (`x`,`y`). */
@@ -37,6 +50,8 @@ export interface InputControllerDeps {
     beginPaneResize(y: number): void;
     /** Resize the grabbed panes by the TOTAL pixel drag (down ⇒ grow the upper pane). */
     paneResizeBy(dyTotal: number): void;
+    /** The separator was released. */
+    endPaneResize?(): void;
     /** Double-click a sub-pane separator → restore the two adjacent panes to an even split. */
     resetPaneSize(y: number): void;
     /** Double-click the time axis → fit the view to content (same as keyboard `0`). */
@@ -205,11 +220,19 @@ export class InputController {
     /** When true (the default), the separators between stacked panes are draggable to
      *  resize the panes above/below. When false, a press there is a normal data-area pan. */
     paneResize = true;
+    /** When true (the default), the user drawings take part in pointer input: they claim a
+     *  press over a drawing or with a tool armed, and see hover moves. When false, every press
+     *  is a plain pan/click and hover leaves them alone; a drawing gesture already under way
+     *  still finishes. */
+    drawings = true;
+    /** Gesture that unlocks manual scaling once a plot drag crosses the slop (`false` = off). */
+    freePan: FreePanTrigger = false;
     private el: HTMLElement | null = null;
     private dragging = false;
     private moved = false;
     private region: DragRegion = 'data';
     private verticalPan = false; // data-area drag also pans price (pane in manual-scale mode)
+    private freePending = false; // data-area drag unlocks manual price-pan once past the slop
     private startX = 0;
     private startY = 0;
     private startRightOffset = 0;
@@ -261,6 +284,7 @@ export class InputController {
         el.addEventListener('pointerup', this.onUp);
         el.addEventListener('pointerleave', this.onLeave);
         el.addEventListener('pointercancel', this.onCancel);
+        el.addEventListener('lostpointercapture', this.onLostCapture);
         el.addEventListener('dblclick', this.onDblClick);
         el.addEventListener('wheel', this.onWheel, { passive: false });
         // Middle-press companions: autoscroll starts on mousedown and Linux paste on
@@ -282,6 +306,8 @@ export class InputController {
         // means crosshair): swallow the synthesized event at the window capture phase,
         // BEFORE any host/plugin contextmenu listener, while a touch gesture is live.
         win?.addEventListener('contextmenu', this.onTouchContextMenu, true);
+        // A hidden page gets no pointerup for the fingers that were down when it hid.
+        el.ownerDocument?.addEventListener?.('visibilitychange', this.onVisibility);
     }
 
     detach(): void {
@@ -291,11 +317,13 @@ export class InputController {
         win?.removeEventListener('keydown', this.onModifier);
         win?.removeEventListener('keyup', this.onModifier);
         win?.removeEventListener('contextmenu', this.onTouchContextMenu, true);
+        el.ownerDocument?.removeEventListener?.('visibilitychange', this.onVisibility);
         el.removeEventListener('pointerdown', this.onDown);
         el.removeEventListener('pointermove', this.onMove);
         el.removeEventListener('pointerup', this.onUp);
         el.removeEventListener('pointerleave', this.onLeave);
         el.removeEventListener('pointercancel', this.onCancel);
+        el.removeEventListener('lostpointercapture', this.onLostCapture);
         el.removeEventListener('dblclick', this.onDblClick);
         el.removeEventListener('wheel', this.onWheel);
         el.removeEventListener('mousedown', this.onMiddleGuard);
@@ -332,7 +360,7 @@ export class InputController {
     private readonly onModifier = (e: KeyboardEvent): void => {
         if (e.repeat || (e.key !== 'Shift' && e.key !== 'Control' && e.key !== 'Meta')) return;
         if (Number.isNaN(this.cursorX)) return; // pointer is not over the chart
-        if (this.dragging && this.region !== 'drawing') return; // mid pan/axis gesture — nothing to re-shape
+        if (this.dragging ? this.region !== 'drawing' : !this.drawings) return; // nothing of the drawings' to re-shape
         this.deps.drawingsPointerMove?.(this.cursorX, this.cursorY, this.snapMode(e), e.shiftKey, e.ctrlKey || e.metaKey);
     };
 
@@ -361,26 +389,34 @@ export class InputController {
     }
 
     private readonly onDown = (e: PointerEvent): void => {
-        if (e.button === 1) {
+        const { x, y } = this.local(e);
+        const freeMatch = this.regionAt(x, y) === 'data' && matchesFreePan(this.freePan, e);
+        if (e.button === 1 && !freeMatch) {
             // Middle-click deletes the drawing under the cursor. The flag lets the
             // mousedown/auxclick companions suppress autoscroll/paste for THIS press only.
-            const { x, y } = this.local(e);
-            this.middleDeleted = this.deps.drawingsDeleteAt?.(x, y) ?? false;
+            this.middleDeleted = this.drawings && (this.deps.drawingsDeleteAt?.(x, y) ?? false);
             if (this.middleDeleted) e.preventDefault();
             return;
         }
-        if (e.button === 2) {
+        if (e.button === 2 && !freeMatch) {
             // Right-click cancels/disarms the active tool — placement, armed drawing
             // tool, ruler, or eraser — reverting to the pointer. The flag lets the
             // contextmenu companion suppress the host's chart menu for THIS press
             // only — a plain right-click still opens it.
-            this.rightCancelled = this.deps.drawingsCancelPlacement?.() ?? false;
+            this.rightCancelled = this.drawings && (this.deps.drawingsCancelPlacement?.() ?? false);
             if (this.rightCancelled) e.preventDefault();
             return;
         }
-        if (e.button !== 0) return;
-        const { x, y } = this.local(e);
+        if (e.button !== 0 && !freeMatch) return;
+        if (e.button !== 0) {
+            if (e.button === 1) this.middleDeleted = true;
+            e.preventDefault();
+        }
         if (e.pointerType === 'touch') {
+            // A press for a contact still held, or a new first finger while any is held, means
+            // the platform never reported those lifts (Android WebViews drop them): those
+            // contacts are gone, and a pinch against them would zoom with one finger.
+            if (this.touches.has(e.pointerId) || (e.isPrimary === true && this.touches.size > 0)) this.dropTouches(e);
             // A second finger during a pan (or long-press crosshair) escalates to a
             // pinch; during a claimed drawing/axis gesture — and beyond two contacts —
             // extra fingers are ignored so they can't corrupt the gesture in flight.
@@ -401,7 +437,7 @@ export class InputController {
         this.lastPressDrawing = false;
         // The drawings layer gets first refusal: when a tool is armed or the press is
         // over a drawing/handle it claims the WHOLE gesture (no pan/fling), atomically.
-        if (this.deps.drawingsClaim?.(x, y)) {
+        if (e.button === 0 && this.drawings && this.deps.drawingsClaim?.(x, y)) {
             this.region = 'drawing';
             this.lastPressDrawing = true;
             this.deps.drawingsPointerDown?.(x, y, this.snapMode(e), e.shiftKey, e.ctrlKey || e.metaKey);
@@ -410,14 +446,14 @@ export class InputController {
         }
         // Shift+press on the empty plot starts the measure ruler in one gesture (a press
         // over a drawing keeps the additive-select meaning of shift, via the claim above).
-        if (e.shiftKey && this.regionAt(x, y) === 'data' && this.deps.drawingsMeasureStart?.(x, y, this.snapMode(e))) {
+        if (!freeMatch && this.drawings && e.shiftKey && this.regionAt(x, y) === 'data' && this.deps.drawingsMeasureStart?.(x, y, this.snapMode(e))) {
             this.region = 'drawing';
             this.lastPressDrawing = true;
             this.capture(e.pointerId);
             return;
         }
         // Ctrl/Cmd+press on the empty plot sweeps a selection box over the drawings.
-        if ((e.ctrlKey || e.metaKey) && this.regionAt(x, y) === 'data' && this.deps.drawingsMarqueeStart?.(x, y)) {
+        if (!freeMatch && this.drawings && (e.ctrlKey || e.metaKey) && this.regionAt(x, y) === 'data' && this.deps.drawingsMarqueeStart?.(x, y)) {
             this.region = 'drawing';
             this.lastPressDrawing = true;
             this.capture(e.pointerId);
@@ -430,9 +466,13 @@ export class InputController {
         this.startBarSpacing = vp.barSpacing;
         this.region = this.regionAt(x, y);
         this.verticalPan = false;
+        this.freePending = false;
         if (this.region === 'price') this.deps.beginPriceScale(x, y);
         else if (this.region === 'separator') this.deps.beginPaneResize(y);
-        else if (this.region === 'data') this.verticalPan = this.deps.beginPricePan(y);
+        else if (this.region === 'data') {
+            this.verticalPan = this.deps.beginPricePan(y);
+            this.freePending = !this.verticalPan && freeMatch;
+        }
         // A stationary touch hold in the plot becomes crosshair inspection — the touch
         // substitute for hovering (a finger can't hover, and a pan would move the view).
         // On an axis strip the same hold opens the host's timezone / price-scale sheet
@@ -472,6 +512,7 @@ export class InputController {
 
     /** Two fingers down: freeze the view and re-base the gesture as an anchored pinch. */
     private beginPinch(e: PointerEvent): void {
+        if (this.touches.size < 2) return; // a pinch needs two live contacts
         this.cancelLongPress();
         if (this.region === 'crosshair') this.deps.onPointerMove(null, null); // inspection ends; the pinch owns the gesture
         const coords = this.deps.getCoords();
@@ -561,6 +602,11 @@ export class InputController {
                 const vp = coords.getViewport();
                 const dx = x - this.startX;
                 if (Math.abs(dx) > slop) this.moved = true;
+                if (this.freePending && (this.moved || Math.abs(y - this.startY) > slop)) {
+                    this.freePending = false;
+                    this.moved = true;
+                    this.verticalPan = this.deps.beginPricePan(this.startY, true);
+                }
                 // Drag right → reveal earlier bars → rightOffset decreases. Track by the effective
                 // pitch (zoom × spacing multiplier) so the chart follows the cursor 1:1.
                 this.deps.apply({ barSpacing: vp.barSpacing, rightOffset: this.startRightOffset - dx / coords.pxPerBar() });
@@ -585,7 +631,7 @@ export class InputController {
             this.el.style.cursor = drawCursor ?? (r === 'price' ? 'ns-resize' : r === 'time' ? 'ew-resize' : r === 'separator' ? 'row-resize' : '');
             // Forward hover moves so the drawings layer can advance a placing ghost
             // (placing is click-based, so the cursor follow happens with no button down).
-            this.deps.drawingsPointerMove?.(x, y, this.snapMode(e), e.shiftKey, e.ctrlKey || e.metaKey);
+            if (this.drawings) this.deps.drawingsPointerMove?.(x, y, this.snapMode(e), e.shiftKey, e.ctrlKey || e.metaKey);
         }
         // Hover crosshair is a MOUSE affordance. A touch never hovers: its crosshair
         // comes only from the long-press inspect path (region 'crosshair' above) —
@@ -635,9 +681,13 @@ export class InputController {
         const tapRelease = this.dragging && !this.moved && (!wasTouch || Math.hypot(x - this.startX, y - this.startY) <= TOUCH_TAP_SLOP);
         if (this.dragging && this.region === 'drawing') {
             this.deps.drawingsPointerUp?.(x, y, this.snapMode(e));
-        } else if (tapRelease && this.region === 'data') {
+        } else if (this.dragging && this.region === 'separator') {
+            this.deps.endPaneResize?.();
+        } else if (tapRelease && this.region === 'data' && e.button === 0) {
             this.deps.onClick(x, y);
-        } else if (this.dragging && this.region === 'data') {
+        } else if (this.dragging && this.region === 'data' && wasTouch) {
+            // Only a finger flicks: a mouse release stops dead, so a scrub lands exactly
+            // where the pointer let go instead of coasting past it.
             const stale = e.timeStamp - this.lastT > FLING_STALE_MS;
             if (!stale && Math.abs(this.vx) > FLING_MIN_SPEED) {
                 const pitch = this.deps.getCoords().pxPerBar();
@@ -672,6 +722,7 @@ export class InputController {
 
     private endGesture(e: PointerEvent): void {
         this.dragging = false;
+        this.freePending = false;
         try {
             this.el?.releasePointerCapture(e.pointerId);
         } catch {
@@ -685,9 +736,38 @@ export class InputController {
         if (e.pointerType === 'touch') this.touches.delete(e.pointerId);
         this.cancelLongPress();
         if (!this.dragging) return;
+        this.abandonGesture(e, e.pointerType === 'touch');
+    };
+
+    /** Drop the gesture in flight where it is: no click, no fling, no stuck `dragging`. */
+    private abandonGesture(e: PointerEvent, touch: boolean): void {
         if (this.region === 'drawing' && !Number.isNaN(this.cursorX)) this.deps.drawingsPointerUp?.(this.cursorX, this.cursorY, this.snapMode(e));
-        if (this.region === 'crosshair' || e.pointerType === 'touch') this.deps.onPointerMove(null, null);
+        // A cancelled separator drag keeps the sizes it reached, so it still reports them.
+        if (this.region === 'separator') this.deps.endPaneResize?.();
+        if (this.region === 'crosshair' || touch) this.deps.onPointerMove(null, null);
         this.endGesture(e);
+    }
+
+    /** Forget every touch contact and end the touch gesture they drove. */
+    private dropTouches(e: PointerEvent): void {
+        this.touches.clear();
+        this.cancelLongPress();
+        if (this.dragging) this.abandonGesture(e, true);
+    }
+
+    /** The chart lost a finger's capture without its lift (another element took it, or the
+     *  platform dropped the contact): its pointerup will never reach the chart. A capture
+     *  handed from a child to the chart bubbles here too, with the child as its target. */
+    private readonly onLostCapture = (e: PointerEvent): void => {
+        if (e.pointerType !== 'touch' || e.target !== this.el || !this.touches.has(e.pointerId)) return;
+        this.onCancel(e);
+    };
+
+    private readonly onVisibility = (): void => {
+        const doc = this.el?.ownerDocument;
+        if (!doc || doc.visibilityState !== 'hidden' || this.touches.size === 0) return;
+        const pointerId = this.touches.keys().next().value!;
+        this.dropTouches({ pointerId, pointerType: 'touch', ctrlKey: false, metaKey: false } as PointerEvent);
     };
 
     private readonly onLeave = (): void => {
@@ -704,7 +784,7 @@ export class InputController {
     /** Shared double-click / double-tap routing, by the region under the point. */
     private doubleActivate(x: number, y: number): void {
         // A drawing double-click opens its settings — suppress the view/scale reset.
-        if (this.deps.drawingsDblClick?.(x, y)) return;
+        if (this.drawings && this.deps.drawingsDblClick?.(x, y)) return;
         const region = this.regionAt(x, y);
         if (region === 'price') this.deps.resetPriceScale(x, y);
         else if (region === 'separator') this.deps.resetPaneSize(y);

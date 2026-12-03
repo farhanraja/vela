@@ -2,7 +2,1399 @@
 
 All notable changes to Vela, newest first.
 
-## [Unreleased]
+## [0.11.0]
+
+### Added
+
+- **Heatmap cells can draw as ellipses.** A heatmap's `mark` now takes `'ellipses'`: each cell draws a soft-edged ellipse as wide as its cell and as tall as its value makes it, flat for a small value and round for a large one. Large values side by side fuse into a band, so a size that rests at a price for a while reads as one mark that thickens and thins with it, and the smallest values stay visible as a row of fine marks. Every column keeps its own ellipse however far you zoom out. Give the scale a ramp whose low end is transparent and small values fade out instead of ending at a hard edge. Ellipses take labels, contour lines, two ramps split at a price and the pointer readout like the other marks, and draw the same on the GPU and on the canvas painter.
+
+## [0.10.21]
+
+### Added
+
+- **Apply and save a drawing's styles from its toolbar.** A selected drawing's toolbar now starts with a **Styles** button. It lists the styles you saved for that tool by name, so one click restyles the drawing, and hovering a style shows it on the drawing first. From the same menu you can save the drawing's current look under a name, delete a saved style, or reset the drawing to the tool's defaults, without opening its settings. The toolbar stays where you dragged it. The menu works from the keyboard too: the arrow keys move through it, Delete removes the focused style, and Escape closes it. With several drawings selected the button is hidden.
+- **Long and Short Position boxes follow the trade.** Once a candle reaches a position's entry, the box shows the trade as open: the stretch price has covered since the fill is shaded darker, from the fill candle to the newest one and from the entry to the current price, in the color of the zone price sits in, with a dashed line from the fill to the current price. The header adds `Open +x%` (or `−x%`). When a candle reaches the target or the stop, the shading and the line stop at that candle, a dot marks the exit, and the header reads `Target hit +x%` or `Stopped −x%`. Only candles inside the box count. A candle that reaches both the target and the stop counts as stopped, since the order within a candle is unknown, and the fill candle counts as reaching the target only when it closes at or past it. It works on live data and in bar replay. **Show trade progress** in the position's settings turns it off.
+- **Heatmaps.** An app or a plugin can now paint a heatmap on a chart: a grid of values over time and price, shown as colored cells behind or in front of the candles. Resting orders in a book, estimated liquidation levels and exposure by strike are all one description away. `defineHeatmap` from `@luxalgo/vela/plugin` registers a heatmap type: you say where its data comes from and how values become colors, then add it with `chart.addNativeIndicator(type)`. It gets a legend row, a settings dialog, a place in the object tree and in saved layouts, like any indicator, and it can sit on the price pane or in a pane of its own. Columns are keyed by time and need not match the chart's bars: several per bar, one per bar or one per several all land where they belong. Rows are price steps of equal height, or any heights for values at irregular prices, and a column can be given as one value per row or as price and size pairs. The color scale takes a built-in or custom ramp, explicit or automatic bounds, a square-root, logarithmic or power curve, flat color classes, a neutral middle for signed values, and two ramps split at a price or at the latest price. Cells draw as tiles, as bands blended between rows, as a surface blended in both directions, as dashes that thicken with the value, or as dots that grow with it. Contour lines can mark where the values cross the levels you choose, and a heatmap can draw lines of its own over its cells, such as the price of each column's largest value. A heatmap can also print each cell's value where it fits, show the newest column as bars against the right edge, show a color bar, and show a readout or a magnified card of the cells under the pointer. It stays fast on long histories: zoomed out, cells that share a pixel are combined so that thin walls stay visible, and a live update re-reads one column. Cells are colored on the GPU where the device has one, and by a canvas painter where it does not.
+
+- **A renderer layer can sit over every other layer.** `registerRendererLayer` takes `placement: 'top'` for a layer that must stay readable whatever is stacked under it, such as a readout or a legend. It sits over the layers of indicators the user brought to the front, which an `'above-data'` layer does not.
+
+### Changed
+
+- **The styles menu lists only the styles you saved.** The ready-made Support, Resistance and Projection looks for lines, and Demand and Supply for zones, are gone, and a style no longer shows a color chip beside its name. Drawings already styled with one keep their look.
+- **A layer placed below the data starts its indicator behind the candles.** A native indicator that paints through a renderer layer used to start in front of the candles whatever the layer's `placement`. One whose layer declares `placement: 'below-data'` now starts behind them, where the layer says it belongs. The user can still restack it from the object tree, and a saved order is kept.
+
+### Fixed
+
+- **Touch keeps working after the device loses track of a finger.** Some Android browsers and in-app views never report that a finger lifted. The next touch then started a zoom with a single finger, which stopped the chart with an error, or the chart ignored every touch after it. A finger the chart can no longer follow (one whose lift never came, one another element took over, or one that was down when the page was hidden) is now let go, and the next touch pans, zooms, taps and draws as usual. Zooming still needs two fingers on the screen.
+
+## [0.10.20]
+
+### Added
+
+- **Place a horizontal line's or ray's label left, in the middle or on the right, above or below the line.** The **Label** section of a Horizontal Line's and a Horizontal Ray's settings now has the **Position** (Left, Middle, Right) and **Side** (Above, Below) choices the trend line already had. A line's label sits at the left edge, the middle or the right edge of the chart; a ray's runs from its anchor to the right edge. A ray's label used to start right on its anchor, under the line; it now starts just past the anchor, above the line, like a horizontal line's. A horizontal line's existing label stays beside its handle until you pick a position. Either label stays whole on the chart: one that would run past the chart's side slides back in (a line's label follows its handle only as far as the edge), one that would be cut off at the top or bottom of its pane moves to the other side of the line, and a ray that starts past the chart's right edge shows no label until it comes into view.
+- **The bar-close countdown and the clock can follow your server's time.** On a computer whose clock runs off, the countdown on the price axis and the clock in the bottom bar used to follow it: a clock 22 seconds fast ended every countdown 22 seconds before the candle closed, hid it until the next candle arrived, and read 22 seconds ahead. Pass a function that asks your server for its time to `clockCorrection.setServerTimeSource`, and both read the server's time instead. Vela asks once, allows for the request's round trip, and asks again every 30 minutes and after the computer's clock changes or the machine wakes. When the server can't answer, Vela keeps its last answer and tries again after 5 seconds, then less and less often, up to once a minute. A host that already receives the server's time can pass it to `clockCorrection.observeServerTime`. Plugins read the same clock: `clockCorrection` is also exported from `@luxalgo/vela/plugin`. Without a server time, a clock that runs slow is still corrected from live candles, as before.
+- **Custom drawing tools.** An app or a plugin can now add its own tools to the drawing
+  toolbar, without forking Vela. `defineDrawing` from `@luxalgo/vela/plugin` registers a tool
+  from one description: you say what the tool paints as a list of shapes (lines, paths,
+  rectangles, ellipses, curves, bands, histogram rows, text, markers, images, tags on the
+  price or time axis, or another drawing used as a part), and the chart does the rest. The
+  tool is placed, selected, reshaped, undone, copied and saved like a built-in one. A tool
+  can compute from the chart's bars without slowing a pan or a zoom, and can hand that work
+  to a worker. It reads the chart's time zone, so it can work in sessions, days and weeks.
+  It can guide each click of its placement, add handles beyond its points, and
+  ask the price scale to keep it in view. Its settings are its own: read-only result rows,
+  prices you can type as points, percent or ticks, titled sections, controls on the
+  quick-settings bar, and a level editor. The tool joins a built-in toolbar group or a
+  group of your own (`registerDrawingGroup`), and its type key works wherever a built-in
+  key does: `setTool`, `add`, the `drawings` option, favorites and saved styles. A tool
+  registered, replaced or removed while charts are open reaches them at once, and the new
+  `drawing:types` event tells a toolbar of your own to refresh. A tool that goes wrong does
+  not take the chart with it: a function of the tool that throws, or a shape the chart cannot
+  draw, is skipped and reported once in the console. An image a tool paints from another
+  origin must be served with CORS headers. For a tool that extends a
+  family Vela already draws, such as a new Fibonacci tool or harmonic pattern, the base
+  classes are exported too.
+- **Drawing values, readouts, hover and click.** `chart.drawings.valueAt(id, time)` returns
+  a drawing's price at a time: the level an alert on a trend line compares the price with.
+  The trend line, ray, extended line, horizontal line and horizontal ray report it, read as
+  the line is painted on a logarithmic scale, and a custom tool reports whatever it
+  defines. `chart.drawings.readout(id)` returns the values a tool reports, and the data
+  window lists them, one group per drawing. `chart.drawings.at(x, y)` and `hovered()` tell
+  which drawing is under a point or under the pointer, and which named part of it. Two new
+  events follow the pointer: `drawing:hover` and `drawing:click`.
+- **More for the magnet to snap to.** `chart.drawings.addSnapSource()` gives the magnet
+  targets from your app: a point, a price level or a time, such as an indicator's value or
+  a round price. A custom drawing tool can offer its own points and levels the same way, so
+  the next drawing snaps to them. A target takes the point only from close by, in weak and
+  strong mode alike, and nothing snaps while the magnet is off.
+- **Menu rows for a drawing.** A drawing action (`registerDrawingAction`) can now list
+  `'menu'` among its `surfaces`. It then shows as a row in the overflow menu of the
+  drawing's toolbar, and at the top of the chart's right-click menu while the pointer is
+  over a drawing, with no need to select the drawing first.
+- **Commands in a drawing toolbar group.** A widget action (`registerWidgetAction`) with
+  `target: 'drawings'` and a `group` adds a row at the end of that group's menu, after its
+  tools: a command such as "Create a tool" that runs your code instead of arming a tool. It
+  works for the built-in groups and for your own, and the mobile drawings list shows the
+  same row. A group of your own can also be on the toolbar before it has any tool: register
+  it with `showEmpty` and an `icon`, and its button opens the menu until the first tool
+  arrives.
+
+### Changed
+
+- **Timeframe shortcuts follow what the active symbol can serve.** The timeframe menu already dimmed the choices a symbol's source can't serve. The favorite chips in the top bar now leave those choices out as well and keep them saved, so they come back on a symbol that serves them. Typing a timeframe the symbol can't serve keeps the quick-entry dialog open with a note, so you can pick another one. That check covers timeframes outside the configured presets too.
+- **Drawings of a tool the page does not have are kept.** A saved document can hold a
+  drawing whose tool is not registered on the page that loads it: the plugin that defines
+  it loads later, or is not installed there. Such a drawing used to be dropped on load, and
+  was missing from the document the next time it was saved. It now stays on the chart as a
+  dashed outline of its points that you can select, move and delete, saves back exactly as
+  it was, and becomes the real drawing as soon as its tool is registered. A tool's
+  remembered settings and saved styles are kept the same way, and a favorite waits for its
+  tool. _(Breaking: `fromJSON`, `setToolDefaults` and `setToolTemplates` no longer drop
+  the entries of an unknown type, so `all()`, `toJSON()`, `toolDefaults()` and
+  `toolTemplates()` can return types the page did not register. Filter them yourself if
+  you relied on the drop.)_
+- **Drawing type keys are open.** `DrawingTypeKey` now accepts any string beside the
+  built-in keys, which keep their completions in an editor. _(Breaking: TypeScript code
+  that switches over `DrawingTypeKey` and expects to have covered every key no longer
+  compiles as exhaustive. Use `BuiltinDrawingType`, exported from `@luxalgo/vela/plugin`,
+  for the list of built-in keys.)_
+- **A drawing type you registered now shows in the toolbar.** A type registered with
+  `registerDrawingType` used to appear in the default toolbar only when its `group` was
+  `'lines'`, `'channels'` or `'pitchforks'`. Every registered type now joins the toolbar, in
+  the built-in group it names or in a group of its own. _(Breaking: a type you registered to
+  arm from your own interface appears in the toolbar too. Register it with `toolbar: false`
+  to keep it out.)_
+
+### Fixed
+
+- **A chart whose first history load failed gets its history once the source answers again.** When a data provider's `getBars` threw an ordinary error on the chart's first load, such as a brief server error or a network drop, the chart read it as a market with no history and stayed that way: the live poll added its newest bars to the empty series, so the chart showed one or two candles and grew from there until you switched the symbol or the timeframe. A live bar arriving on a chart whose load came back empty now asks for the history again, and the full history replaces the streamed candles as soon as the source serves it. Indicators re-run over it, and the chart reports it as a load: `load:start`, `load:end`, then `history:complete`. While the history keeps coming back empty, the live bars still show and the request is repeated at growing intervals for about five minutes; a source that streams bars and serves no history is then left alone.
+- **Gann Box and Gann Square numbers follow the ratio you set.** Their levels used to carry the ratio they were created with as a fixed label, and the settings grid edits only the ratio. A level changed from 0.382 to 0.4 kept painting "0.382", and the drawing saved that old number. The painted number now follows the level's own ratio, and a drawing saved with one of those old numbers shows the right one when it loads. A label you typed yourself is kept as it is.
+- **Time ticks stay readable across compressed trading breaks.** The time axis and
+  grid skip clock ticks inside a break. On intraday charts, repeated dates in the
+  same break share one marker, with calendar landmarks and the reopening bar's date
+  given priority. Candle spacing is preserved.
+- **Moving an indicator to another pane no longer leaves an empty legend behind.** When an
+  indicator that lives in its own pane is moved to a different pane, the pane's now-empty
+  legend is removed instead of lingering, so repeated moves no longer accumulate stale
+  legends.
+- **Charts on the same market share one live price feed.** Several charts in a workspace
+  showing the same symbol and timeframe each opened their own live connection, so they
+  used more connections than needed and could briefly show different latest prices. They
+  now share one feed and always show the same price.
+- **A chart no longer reports the start of its history too early.** When a data source
+  that streams its answer returned slightly fewer candles than the chart asked for, Vela
+  reported that the market's history began there, even when older candles existed. It
+  now asks for the older candles, as a deep load does, and reports the start of history
+  only when there are none.
+- **Live candles end on their final values.** Some data sources confirm a candle's final values a few seconds after the next candle has opened. The chart used to ignore them, so a candle kept the values it had when the next one opened: a close a little off, or a high or low reached in its last seconds missing, until the page was reloaded. The chart now replaces the candle with its final values, so a live chart shows what a reload shows. Scripts read the corrected candle on their next update, and `bar` still reports only the newest candle.
+- **Live updates no longer stop for good when one poll hangs.** On a data source without `subscribe`, the chart polls `getBars` for the latest bars every few seconds, and the next poll waited for the previous one to settle. A request that never settled, such as one on a half-open connection, stopped the chart's live updates until you changed the symbol or the timeframe. A poll that takes longer than 10 seconds is now given up and the next one runs as usual; if the slow request answers later, its bars are dropped.
+- **A drawing with a point that is not a finite number is skipped on restore.** `chart.drawings.fromJSON()` already dropped malformed drawings; it now also drops one whose point has a `NaN` or infinite time or price. Such a drawing could never be drawn, yet it stayed in the object tree and the undo history, and `toJSON()` handed it back to be saved again. The other drawings in the document load as before.
+- **Anchored VWAP panning.** Drag inside the shaded band to pan the chart and keep the anchor in
+  place. Use the VWAP line, a visible band stroke, or the anchor handle to move the drawing.
+- **An indicator removed while its script is still being prepared leaves nothing behind.** When an indicator came off the chart before its engine finished preparing the script, the chart still put up its legend row, with loading dots that never cleared, and its pane. Nothing ran the script and nothing took the row off again. A host that applies a saved state while the chart is still loading takes its scripts off and puts them back, so every slow script showed twice: the stuck row and the copy that loads. Scripts whose preparation is a network round trip, such as a server-side engine's, were the ones affected. A preparation that fails after its indicator was removed no longer reports an `indicator:error` either.
+- **The measure ruler and the Date & Price Range drawing read moves at the symbol's own precision, in pips or ticks.** The price change used to be rounded to two decimals on every market, so a move on a currency pair or a low-priced coin read `-0.00`. The label now leads with the move and its percent, then a quieter line with the pips (on a currency pair) or the ticks (elsewhere), the bars and the time: `−0.00219 · −0.20%` over `−21.9 pips · 5 bars · 5h`. Large numbers are grouped, a rise on a series below zero reads as a positive percent, the ruler's label stays inside the chart at its edges, and Arabic and Hebrew labels read right to left with every number intact. A data source sets the pip size with `SymbolInfo.pipsize`; on a symbol whose `type` is `'forex'` it defaults to 0.0001, or 0.01 for a pair quoted to two or three decimals. _(Breaking for hosts that reword this label through `messages`: its text now comes from `drawing.measure.headline`, `drawing.measure.pips`, `drawing.measure.ticks` and `drawing.measure.bars`, which replace the `drawing.ruler.*` and `drawing.measure.priceChange` / `barsAndDuration` messages.)_
+- **Indicators and live updates follow the candles when a data provider answers out of order.** A provider that returned its bars newest first, or repeated a bar at a page boundary, drew correct candles, but indicators ran over the bars in the order received, live updates to the newest bar could be dropped, and the cached history could keep the forming bar as closed while losing an older one. The chart now puts every answer in time order and keeps the later of two bars that open at the same time, as the candles always did. Tick charts keep separate bars that open in the same millisecond.
+- **Object tree groups are saved with the chart.** Groups you make in the object tree used to live only as long as the page: a reload, a switch between saved workspaces or `applyState` brought the drawings back ungrouped. The groups now travel in the drawings document (`drawings.toJSON().groups`), so they're saved and restored wherever the drawings are, including a workspace's saved state. `chart.drawings.groups()` and `setGroups()` read and replace them, and the new `drawing:groups` event says when they change. Undo and redo leave the groups as they are.
+
+## [0.10.19]
+
+### Fixed
+
+- **Removing the last comparison after a reload returns the price axis to its earlier scale.** A comparison on the **Same % scale** switches the main axis to percentage mode and switches it back when the last one leaves. That way back was lost as soon as the chart was reloaded or a saved state was applied, so the axis stayed in percentage mode until you changed it by hand. The saved chart state now remembers the scale the axis was on, regular or logarithmic, and the axis returns to it after a reload, a switch between saved workspaces, or `applyState`. A chart that was already in percentage mode before the comparison stays there, as before. Charts saved by an earlier version carry no earlier scale: removing their comparisons leaves the axis in percentage mode one last time.
+
+## [0.10.18]
+
+### Added
+
+- **Compare symbols on the main chart.** A circular `+` button beside the symbol picker in the top bar (and a Compare symbol row in the mobile menu) opens a dedicated comparison picker to overlay one or more secondary symbols as colored lines. You can place each comparison on the **Same % scale** (switching the main axis to percentage mode automatically so every series rebases to 0% at the left edge of the visible window, and restoring the previous scale when the last shared comparison is removed), on a **New price scale**, or in a **New pane**. Compared symbols display colored name and last-value badges on the price axis, per-symbol percentage readouts in the legend and data window, customizable symbol/source/scale/line settings, and full undo/redo and workspace persistence.
+- **Percentage scale quick toggle on the price axis.** A `%` button now sits beside the `L` (logarithmic) and `A` (auto) buttons at the bottom of each pane's price scale for one-click toggling between absolute prices and percentage change.
+- **Indicator value and name labels on the price scale.** Each indicator plot's value on the last bar now shows as a chip in the plot's color on the scale it draws against: the price scale, an indicator pane's scale, or a merged indicator's own column. Two new toggles under the price scale's **Labels** menu (and in Chart settings → Scales and lines) control them: **Indicator value labels** (on by default) and **Indicator name labels** (off by default), which puts the indicator's name, and the plot's name when the indicator labels more than one, in a tinted chip at the plot's edge, level with the value and readable on any chart background. Labels that would overlap are moved apart (with names on, all of a pane's labels share one set of rows), the last price label always keeps its place, and a label with no room left in its pane is left off. A plot a script keeps off the price scale (`display.priceScale: false`) gets no label. Both choices are saved with the chart settings.
+
+## [0.10.17]
+
+### Fixed
+
+- **Pressing Escape closes indicator settings even when focus is on the chart.** A chart key handler clearing the crosshair used to prevent Escape from dismissing an open indicator settings dialog, while nested dialogs (such as a symbol picker opened from a symbol input) now reliably keep Escape to themselves until closed.
+
+## [0.10.16]
+
+### Added
+
+- **Tick timeframes (`nT`) and pluggable series adapters.** Vela now recognizes tick-count timeframes (`1T`, `10T`, `100T`, `1000T`, or bare `T`) across timeframe parsing, picker sorting, and per-symbol availability gating, and exposes `registerSeriesAdapter` on the plugin SDK so extensions can supply custom or variable-duration bar series. On variable-duration series, bars carry an optional monotonic `seq` identity for same-millisecond updates, sub-minute time-axis ticks and crosshair stamps show seconds, the bar-close countdown hides automatically, and fixed-interval gap healing stands down.
+
+## [0.10.15]
+
+### Added
+
+- **Ichimoku Cloud, Correlation Coefficient, Correlation - Log, and Volatility Close-to-Close built-in indicators.**
+  Ichimoku Cloud plots Conversion Line, Base Line, backward-shifted Lagging Span, and the
+  forward-projected bullish/bearish cloud into the chart's right whitespace, with an optional
+  secondary symbol input. Correlation Coefficient and Correlation - Log compute rolling Pearson
+  correlation across instruments (prices or log returns) in their own pane and open their
+  settings dialog automatically when added from the indicator picker so you can pick the
+  symbol(s) immediately. Volatility Close-to-Close computes annualized sample standard deviation
+  of bar-to-bar close log returns.
+- **Built-in symbol picker inside indicator settings and multi-symbol support for native indicators.**
+  Symbol inputs in indicator settings now open the workspace's symbol search dialog by default
+  without dismissing the settings dialog behind it, and custom native indicators can request
+  and subscribe to secondary symbol series through `fetchSeries` and `subscribeSeries`.
+
+### Changed
+
+- **Indicators from a script list appear sooner.** When the `indicators` option lists
+  scripts by URL, the workspace now downloads them all at once instead of one after
+  another. The indicators that start switched on no longer wait for every other script
+  in the list: with 13 scripts, they appear in about half a second instead of nearly two.
+- **Hyperliquid charts start with far fewer requests.** The Hyperliquid provider builds
+  its symbol list from one request for every exchange's markets, instead of one request
+  per exchange after first asking which exchanges exist. A chart now opens with 4
+  requests instead of 14, and its first candles arrive sooner.
+- **Coinbase charts switch symbols faster.** The Coinbase provider reads a symbol's
+  details from the product list it already downloaded instead of asking Coinbase again.
+  Coinbase limits how fast requests can be sent, so the candles no longer wait behind
+  that extra request and a switch takes about half as long.
+- **Opening a Binance perpetual no longer downloads the futures list again.** The
+  provider reads each perpetual's details from the futures list it already has, instead
+  of downloading the whole list for every new perpetual you open.
+- **Binance charts start faster.** The Binance provider now asks only for actively traded
+  pairs when it builds its symbol list. The download is about six times smaller and holds
+  the same symbols, so a Binance chart shows its first candles sooner.
+- **Charts on the same market load their candles once.** When several charts in a
+  workspace open the same symbol and timeframe together, on first load or when synced
+  charts switch, they now share one download instead of each asking for the same
+  candles. The last chart fills in as fast as the first.
+
+### Fixed
+
+- **A closed symbol search no longer loads symbol icons.** With a custom symbol ranking
+  registered, closing the search before its results finished ranking still rebuilt the
+  hidden list and loaded about a hundred icons nobody could see. The list now rebuilds
+  the next time the search opens.
+- **Crossing band fills render cleanly under WebGL2.** Where two filled series cross between
+  adjacent bars (such as an Ichimoku Cloud twist), the fill now splits cleanly at the
+  intersection instead of drawing an overlapping bow-tie quad.
+
+## [0.10.14]
+
+### Added
+
+- **Full screen.** A new button at the end of the top bar, or Alt+Enter, leaves only the
+  charts on screen: the top bar, the drawing toolbar, the bottom bar and the sidebar
+  hide, and the open side panel closes. Esc or Alt+Enter brings everything back as it
+  was. Esc first closes an open menu or dialog, clears a selected drawing or puts an
+  armed drawing tool down, and leaves on the next press. In code,
+  `workspace.setFullscreen(true)` enters, `workspace.fullscreen` reads the state, and the
+  `fullscreen:changed` event lets a page hide its own interface around the charts at the
+  same moment. The button is the `'fullscreen'` entry of the `topbar` option: a page that
+  lists its own `topbar.right` adds it to get the button and the shortcut, and a page
+  that already uses Alt+Enter for something else leaves it out. A plugin reads, follows
+  and drives it through `ctx.fullscreen`, so a panel it docked under the charts can step
+  aside too. Desktop layout only.
+
+### Changed
+
+- **Sync drawings on all charts links the charts that show the same symbol.** A drawing
+  made on one chart used to be copied onto every linked chart, whatever each one
+  showed: a volume profile drawn on BTCUSDT appeared on an ETHUSDT chart beside it.
+  A drawing, the preview of one being placed, an edit and a deletion now reach only
+  the charts on the same symbol, written with or without its venue (`BTCUSDT` and
+  `binance:BTCUSDT` are one symbol). A copy an earlier version put on another symbol
+  stays there as a drawing of its own. Where drawings belong to the symbol
+  (`clearOnSymbolChange`), a chart that switches to a symbol also catches up with the
+  charts already on it: it shows their drawings, takes the edits made while it showed
+  something else, and loses the drawings deleted in the meantime.
+  _(Breaking: a drawing is no longer copied to linked charts on other symbols.)_
+
+### Fixed
+
+- **An indicator's fill keeps up when it runs again over more history.** When older bars
+  loaded behind the view and an indicator ran again over them (a script that runs on a
+  server, or any engine that hands back a new model), the chart updated its
+  lines but kept the fill colors, bgcolor spans, hlines and barcolors of the first run.
+  The fill then sat on the wrong candles, the newest candles had none, and it stopped
+  following the live bars until the indicator was hidden and shown. A run's update now
+  carries all of them.
+- **Maximizing one chart of a split layout no longer crashes the page on iPhone.** The
+  other charts used to stretch to full size, hidden under the maximized one, so a 2×2
+  layout drew four full-screen charts at once: four times the canvas memory, enough for
+  iOS Safari to close the tab when the phone bar's maximize button was tapped. The other
+  charts now leave the layout while one chart is maximized and keep the size they had,
+  so restoring the layout is still instant.
+- **The countdown to bar close no longer jumps up a minute on a slow device clock.**
+  The countdown and the bottom-bar clock read this device's clock, but candles open on
+  the exchange's. On a computer or phone running a few seconds slow, the next candle
+  landed while the countdown still showed a few seconds left, and a 1-minute countdown
+  jumped to `01:04`, then stayed those seconds high all minute. A candle can't arrive
+  before it opens, so one that arrives before the device clock reaches its open time
+  proves the clock is slow by at least the gap: the countdown and the clock now add it
+  (`clockCorrection`, exported for a host clock display). Only intraday candles teach
+  it, at most 2 minutes, and it resets when the device clock is set or the machine
+  sleeps. A fast clock reads as before, hiding the countdown a moment early until the
+  next candle arrives.
+- **Candle readouts and Fibonacci price labels show the symbol's price precision.**
+  On a pair such as EURUSD, the OHLC readout and price levels show all five decimals.
+- **The measure ruler stays on its candles while you place it.** After the first click
+  of a measurement, panning or zooming the chart left the ruler's start at the same
+  spot on screen, over another bar and price, and the label measured from there. The
+  start now stays on the time and price you clicked, through a pan, a zoom, a new bar
+  or a price-scale change.
+- **Crossing band fills render cleanly under WebGL2.** Where two filled series cross between
+  adjacent bars (such as an Ichimoku Cloud twist), the fill now splits cleanly at the
+  intersection instead of drawing an overlapping bow-tie quad.
+
+## [0.10.13]
+
+### Added
+
+- **Apps can add their own buttons to a selected drawing.** `registerDrawingAction` puts an
+  icon button on the toolbar that floats by a selected drawing, next to its settings wheel,
+  and a labelled button in the drawing's settings dialog. Each action decides which drawings
+  it applies to, so an app can offer an alert on lines and channels only, and it receives the
+  drawing as it is when the user clicks.
+
+## [0.10.12]
+
+### Fixed
+
+- **Open menus stay with the chart when the page scrolls.** On a page that scrolls around the
+  chart, an open timeframe, chart style or time zone menu stayed where it was on screen
+  while its button scrolled away, so it came loose from the toolbar. A right-click menu or
+  the alerts list jumped to the top of the window, where a page header could hide it. An
+  open menu now keeps its place in the chart and moves with it, as the layout menu already
+  did. A chart that fills its page was not affected.
+- **Candles with the wick turned off stay visible when you zoom out.** Once candles became
+  too narrow to show a body, a chart with **Wick** off in the candle settings drew nothing,
+  and zooming out further brought the candles back as thin lines that ignored the setting.
+  A candle too narrow for a body now draws as a thin line over its body, in the body's
+  color, or in the border's color when only the border is on. With the body, border and
+  wick all off, candles stay hidden at every zoom.
+
+## [0.10.11]
+
+### Fixed
+
+- **The indicators added in 0.10.9 read better in 17 languages.** A second, line-by-line
+  reading of the translations that shipped in 0.10.10 corrected 75 messages. Tooltips that
+  could be misread now say what the English says (Arabic, Spanish, Portuguese, Turkish).
+  Short titles no longer abbreviate volatility the way the same pack abbreviates volume
+  (Hindi, Portuguese, Spanish, Turkish). Names follow the market's own term where there is
+  one: Advance/Decline in Japanese, the Accumulative Swing Index in Chinese, Momentum in
+  Traditional Chinese, the Guppy averages in Korean. In Polish, the Double, Triple and
+  Multiple moving averages are named by their count, so they no longer read as double or
+  triple smoothing. A plot named after an indicator whose name stays in English keeps that
+  name too (German, Indonesian, Italian, Thai). Malay and Vietnamese needed no change.
+
+## [0.10.10]
+
+### Fixed
+
+- **The indicators added in 0.10.9 read in every shipped language.** The twenty-five
+  built-in indicators of 0.10.9 showed their names, settings, tooltips and plot names in
+  English whatever the chart's language. All 19 language packs now translate them, in each
+  pack's own vocabulary: a pack that keeps most indicator names in English keeps the new
+  ones too. The **Free pan** switch of the chart settings and the keyboard help line about
+  typing a timeframe are translated as well, so every pack again covers every message.
+
+## [0.10.9]
+
+### Added
+
+- **`symbolMenuFromKey` keeps typed letters from opening the symbol search.** Typing a
+  letter or `0` on a chart opens the symbol search, which takes those keys from a page that
+  uses bare letters for its own shortcuts, or that chooses the symbol outside the chart.
+  `symbolMenuFromKey: false` on a workspace or widget leaves them to the page. The option
+  is on by default, so nothing changes until you set it. The topbar's symbol button still
+  opens the search, typing a digit still opens the timeframe entry, and the shortcuts panel
+  lists only what the shell does.
+
+- **Twenty-five more built-in indicators.** The Indicators menu and `addNativeIndicator` gain
+  Median Price, Typical Price, Average Price, Momentum, Moving Average Channel, Standard
+  Error Bands, Volatility Index, Net Volume, Accelerator Oscillator, Accumulative Swing
+  Index, Rank Correlation Index, Majority Rule, Advance/Decline, Trend Strength Index, Chop
+  Zone, Standard Error, Volatility O-H-L-C and Volatility Zero Trend Close-to-Close, and
+  seven moving-average studies: MA Cross, EMA Cross, MA with EMA Cross, Moving Average
+  Double, Moving Average Triple, Moving Average Multiple and Guppy Multiple Moving Average.
+  Each has its own settings, legend row and saved state, like the other built-in studies.
+  Rank Correlation Index and Trend Strength Index read from −1 to 1. Volatility Index is
+  Wilder's volatility stop: a line that trails the most favorable close by a multiple of
+  the average true range and changes sides when a close crosses it. The two volatility
+  studies count each bar by the time since the bar before it, so a weekend or an overnight
+  gap weighs as the days it spans, on any timeframe. The Accumulative Swing Index line
+  takes the bullish color above its last confirmed swing high and the bearish color below
+  its last confirmed swing low. The three cross studies draw two averages and mark every
+  bar where they change sides, in the bullish or the bearish color by the way the first
+  crossed the second. Moving Average Double, Triple and Multiple draw two, three or six
+  averages of one source as Simple, Exponential or Weighted lines, and the Guppy study
+  draws its six short and six long exponential averages in two colors.
+
+- **Drawings can belong to the chart's symbol.** By default a chart keeps its drawings when
+  its symbol changes, so a line drawn on one instrument stays at the same prices on the
+  next. With `drawings: { clearOnSymbolChange: true }`, or
+  `chart.drawings.setClearOnSymbolChange(true)` on a live chart, switching to another symbol
+  removes every drawing as the switch starts. A timeframe or session change keeps them, and
+  a restored state keeps the drawings it carries. Vela stores nothing per symbol itself: the
+  drawing tools guide shows how an app keeps one document per symbol and puts it back.
+  Three additions serve that. `chart.drawings.clear()` removes every drawing as one undo
+  step. The new `drawing:history` event tells you when an undo or a redo changed the
+  drawings, which no other drawing event did. The new `drawing:replaced` event tells you
+  when the drawings changed as a whole, because a document was loaded or the symbol
+  changed; the object tree and the Undo button follow it, so neither is left showing
+  drawings or steps that are gone.
+
+### Changed
+
+- **Charts with many line plots pan and zoom about three times faster.** A chart that
+  stacks many indicator lines, or one zoomed far out, used to stutter while you dragged or
+  zoomed it. With the default WebGL drawing, each frame of such a chart now takes about a
+  third of the time it did, and the gain grows with the number of lines and bars on screen.
+  Lines, the dot markers of a circles plot and the line and area price styles all benefit.
+  The picture itself is unchanged, pixel for pixel.
+
+### Fixed
+
+- **Historical Volatility no longer draws its oldest bars as a black block.** The first
+  hundred bars of the chart's history showed a solid black line and fill. They now draw in
+  the neutral color until the indicator has a hundred bars of its own readings to grade the
+  color by.
+
+- **An undone drawing no longer comes back after a reload.** Undoing or redoing a drawing
+  change in a workspace was not reported as a change, so the saved state, and the app
+  listening to `state:changed`, kept the drawings as they were before the undo until
+  something else changed. The same held for a drawings document loaded with
+  `chart.drawings.fromJSON`. Both are saved now.
+
+## [0.10.8]
+
+### Changed
+
+- **Zooming out no longer stops when the bars fill the chart.** The zoom-out limit is now a
+  fixed minimum bar width of half a pixel, whatever the length of the series. A short series,
+  such as a few years of monthly bars, shrinks to a narrow band with empty space on both
+  sides. The time axis keeps its dates and gridlines from the first bar onward, into the
+  future, and shows none before the first bar. Zooming out loads no extra history. The
+  zoom-in limit, the rule that two bars stay on screen while panning, the eased zoom and the
+  zoom anchor are unchanged. The **ALL** range, **Reset chart view** and a double-click on
+  the time axis still fit the data to the chart. When the view spans decades or centuries,
+  the time axis and its gridlines step by 2, 5, 10, 20, 50 or more years instead of one line
+  per year.
+
+## [0.10.7]
+
+### Added
+
+- **Check several choices in one indicator setting.** A scripting engine can mark a text setting
+  that has choices as `multiple`, on the Inputs tab or the Properties tab. The settings dialog
+  then shows its choices as checkboxes in one dropdown, which stays open while you check and
+  clear them with the pointer or the keyboard, and the closed field lists the checked choices.
+  The setting is still saved as one text value, the checked choices joined by the setting's
+  separator in their listed order, so layouts, `setInputs`, `setProps` and saved charts handle
+  it as before. Choices marked `locked` stay checked and cannot be cleared.
+- **Help marks on settings sections.** An input's `groupHelp` puts a small question mark beside
+  its section heading in the indicator settings dialog, on any tab. Pointing at it shows the
+  help text, and clicking it opens the help page in a new tab when one is given. Only `http`
+  and `https` addresses open; any other address leaves the mark a tooltip only.
+
+### Changed
+
+- **Dropdowns in indicator settings show their full choice.** A dropdown in an indicator's
+  settings dialog is now as wide as its longest choice instead of a fixed narrow box, so a
+  choice such as "On bar close" no longer reads "On bar …". It is never narrower than before,
+  and it stops at the edge of the dialog, where a longer choice is shortened as before.
+- **Vela requires `@luxalgo/vela-ui` 0.4.2.** The kit adds the help icon and the help mark
+  beside a section heading that the indicator settings dialog uses.
+
+## [0.10.6]
+
+### Added
+
+- **Free pan across time and price in one drag.** Set `freePan` on the chart or workspace (or
+  switch **Free pan** on under *Scales and lines → Price scale*) so dragging an auto-scaled
+  pane freezes its visible range into manual mode as soon as the drag begins, moving time and
+  price together without a jump while leaving clicks and middle-click drawing deletion
+  untouched. Pass `true` (plain left-drag), `'alt'`, `'shift'`, `'mod'`, or a custom
+  `(e) => boolean` predicate — or update it live through `chart.renderer.set('freePan', …)` —
+  to bind free panning to any control. Its on/off state is saved in `priceScale.freePan` and
+  travels across style-linked charts.
+- **Rectangles can show their midline.** A rectangle's settings have a **Midline** switch, off
+  by default, that draws a line halfway between its top and bottom, such as a range's 50%
+  level, across the full width of the box, and breaks around the box's label so the text stays
+  clear. The line moves with the box while you draw, resize or move it. Its color follows the
+  border color until you pick one, and its style is dashed until you change it. The setting is
+  saved with the drawing in its `props` (`midline`, `midColor`, `midStyle`), so it comes back on
+  reload and travels with tool styles, copies and linked charts. Rectangles saved before this
+  change look the same.
+
+### Fixed
+
+- **Synced drawings stay linked after a reload.** With drawings sync on, a drawing made in
+  an earlier session now moves, restyles and deletes together with its copies on the other
+  charts, as it did on the day it was drawn. This also covers layouts restored with
+  `applyState` and charts that a layout change brings back. Copies that still match are
+  linked again, including in layouts saved before this fix; a copy you changed while sync
+  was off stays independent. Turning drawings sync on links matching copies the same way.
+- **Inline date-time and session inputs show at full width.** In an indicator's settings
+  dialog, a date-and-time or session input placed on the same line as another input (such as
+  an enable checkbox) was squeezed into a narrow column that cut off the date and time text.
+  It now keeps the same full width as a standalone date-and-time or session row.
+
+## [0.10.5]
+
+### Added
+
+- **Line with markers, step line and columns.** Three more chart styles suit series with one
+  value per bar, such as economic data. Line with markers draws the line with a dot on each
+  bar, shown once the bars are far enough apart to tell the dots apart. Step line holds each
+  value flat until the next bar, then steps to it. Columns draw a column per bar from the
+  bottom of the chart up to its value, in the up color when the value is at or above the
+  previous bar's and in the down color when it is lower. Pick them from the chart style menu
+  or with `priceStyle: 'linemarkers'`, `'stepline'` or `'columns'`. The first two take the
+  line's color and width from the chart settings; columns have their own up and down colors,
+  which start as the chart's up and down colors at half opacity.
+- **Data sources can refuse a timeframe they never serve.** A provider can now say that a
+  series does not exist at a timeframe, such as a monthly economic series asked for hourly
+  bars, by throwing a `DataUnavailableError` that names the finest timeframe it serves. The
+  chart then stops loading and polling that market instead of waiting on an empty chart, and
+  fires `data:unavailable` with the provider's suggested timeframes so the page can switch.
+  A script that asks for such a series with `request.security` gets the provider's message
+  instead of empty data. Any other provider error still reads as an empty answer. In the
+  workspace, a chart on such a symbol switches to the timeframe the source suggests and says
+  so. The timeframe you picked stays yours: it is the one saved with the layout and shared
+  with linked charts, and it comes back on the next symbol that serves it.
+- **Data providers can describe what each symbol offers.** `getSymbolInfo` now has typed,
+  documented fields for a symbol's data: the timeframes the source serves for it (the finest
+  one and its natural one, or an exact list), whether it has volume (`volume: false` when it
+  has none), and the market's time zone and trading hours. A chart opened on a symbol without
+  volume, such as a macro-economic series, no longer adds the volume indicator on its own; a
+  volume indicator you added or saved stays. Hosts that save a chart's indicators themselves
+  can read `chart.pendingNativeIndicators()` beside `presentNativeIndicators()`, so a save made
+  while that choice is still loading keeps the volume indicator.
+- **Series with one value per bar are drawn as a line.** A data provider can now say that a
+  symbol has one value per bar at every timeframe, such as an economic series, with
+  `ohlc: false` in `getSymbolInfo`. Candles, bars and Heikin Ashi have nothing to show there,
+  so the chart draws such a symbol as a line whatever style is chosen, and the style menu, the
+  mobile style list and the chart settings show those styles greyed out, with a tooltip saying
+  why. The style you chose stays yours: it is the one saved with the layout, and it comes back
+  on the next symbol that can draw it. Picking another style on such a symbol, such as an
+  area, makes it your style. Nothing is greyed while the symbol's information is still
+  loading. A plugin chart type can declare which symbols it can draw with `supports`, and it is
+  greyed and replaced by a line the same way. Hosts read the drawn style with
+  `chart.renderer.get('shownPriceStyle')`, the symbol's facts with `chart.symbolFacts()` and the
+  `symbol:facts` event, and test a style with `priceStyleApplies`. In the workspace,
+  `cell.priceStyle` is the drawn style and `cell.requestedPriceStyle` the chosen one.
+
+### Changed
+
+- **Vela requires `@luxalgo/vela-ui` 0.4.1.** The kit adds the icons of the new chart
+  styles and lets a menu row or a select option say why it is unavailable, which the
+  chart style pickers use.
+
+### Fixed
+
+- **Month and second timeframes are measured correctly.** A timeframe written with a month
+  count (`1M`, `3M`, `12M`) was measured as that many minutes in places, and a seconds
+  timeframe (`30S`) as one hour. Scripts that ask for monthly or quarterly data now load it
+  in one right-sized request instead of a long run of oversized ones, and on these charts
+  live updates, replay and the drawing tools that read finer-timeframe data work from the
+  true bar length.
+
+## [0.10.4]
+
+### Changed
+
+- **Vela requires `@luxalgo/vela-ui` 0.4.0.** In the kit, the component that shows a value
+  under its label is now the figure (`@luxalgo/vela-ui/figure`, `createFigure`), because
+  content blockers blocked the old stat module. Its
+  [changelog](packages/vela-ui/CHANGELOG.md) explains how to move to it.
+
+### Fixed
+
+- **Open menus stay on top of the chart.** On a fresh install, the timeframe and chart style
+  menus could sink under the chart as soon as the pointer left them, so they seemed to vanish
+  when the pointer crossed the status line. They now stay above the chart until you close
+  them.
+- **Search fields clear with a cross in the theme's color.** The cross that clears a search
+  field shows in the chart's text color, white on a dark theme and black on a light one,
+  instead of the browser's own blue one.
+
+## [0.10.3]
+
+### Added
+
+- **Toasts, cards and treemaps in the kit.** `@luxalgo/vela-ui` 0.3.0, which Vela now requires,
+  adds toasts that stack in a corner and can be raised from anywhere, a card for one subject
+  (a panel of figures, a chart with its title) and a treemap of weighted tiles tinted by a
+  value. Its [changelog](packages/vela-ui/CHANGELOG.md) has the details.
+
+### Changed
+
+- **Script alerts arrive as cards that stack.** When an indicator raises an alert, it now shows
+  as a card in the bottom corner of the charts: the alert's title, then the symbol, timeframe
+  and indicator with its message, under a bell. Alerts that fire close together stack instead
+  of replacing each other; hovering the stack spreads it out and holds it, and a swipe
+  dismisses one. Plugins can raise their own notices there with the toasts of
+  `@luxalgo/vela-ui`.
+
+### Fixed
+
+- **Script box text sits on the box's midpoint and is never cut off.** Text inside a Pine
+  Script® box was drawn slightly above the box's centre, so it no longer lined up with a
+  level drawn through the middle of the box, and a box smaller than its text cut the letters
+  off at its edges. The text is now centred on the midpoint and shows in full, overflowing a
+  box too small for it, as text on a drawn rectangle does. To keep text inside its box, use
+  the automatic text size: it shrinks the text to fit the box, and hides it when the box is
+  too small to hold readable text.
+- **The chart's dialogs name their close button.** Screen readers announced the ✕ of the
+  settings, the symbol search, the timeframe and the other dialogs as an unnamed button; it
+  is now "Close", in the chart's language.
+
+## [0.10.2]
+
+### Added
+
+- **Every Hyperliquid market, HIP-3 dexes included.** The Hyperliquid provider now serves the
+  perpetuals that builder-deployed (HIP-3) dexes list next to the main perps and spot pairs:
+  stocks, commodities, indices and whatever else is deployed, around the clock. Chart one by
+  the name Hyperliquid gives it, with the provider in front (`hyperliquid:xyz:TSLA`). Symbol
+  search finds them with the dex's name in the description, and they load with live candles
+  and the right price precision. Main perps and spot pairs work as before.
+
+## [0.10.1]
+
+### Added
+
+- **More components for the panels next to a chart.** `@luxalgo/vela-ui` 0.2.0, which Vela now
+  requires, adds a slider, collapsible sections, list rows, sort buttons for lists that are
+  not tables, and a month grid of daily figures. Its tabs can read on two lines, and its
+  buttons can hold key caps or be favorite stars. Its
+  [changelog](packages/vela-ui/CHANGELOG.md) has the details.
+
+### Fixed
+
+- **The current price wears the candles' own colors on every candle style.** On a
+  candle-based plugin style that keeps its own candle colors (Footprint, TPO), the
+  current-price line, label and countdown stayed the chart's default up/down colors;
+  they now take the last candle's color as it is painted, and its outline color when
+  candle bodies are hidden.
+- **The chart no longer restyles the page around it.** Once the chart had built a control of
+  the UI kit, the page's own controls that share its part names took the kit's styles too:
+  opening the chart settings, for one, restyled every shadcn/ui select on the page. The kit's
+  styles now stay inside the chart, the menus and dialogs it opens, and other kit hosts. The
+  fix ships in `@luxalgo/vela-ui` 0.2.0, which Vela now requires.
+- **Switch rows in the chart's menus** fill with the theme's selected color when on, like every
+  other toggle, instead of the accent (from `@luxalgo/vela-ui` 0.2.0).
+- **A timeline mark's popup has its card again.** Since 0.10.0 the popup showed its titles,
+  text and buttons unstyled, with no background, so they were hard to read over the chart. It
+  is the UI kit's callout panel again: an elevated card with bold titles, muted text and
+  themed buttons, which a theme's `callout-bubble` parts restyle.
+
+## [0.10.0]
+
+### Added
+
+- **The package carries what a coding agent needs.** Six agent skills in `skills/`
+  (building charts, data providers, indicators and scripting engines, drawing tools,
+  extending charts with plugins, upgrading from 0.9), the docs, the
+  changelog and an `llms.txt` index now ship with it, matching the installed version.
+  `npx skills experimental_sync` links the skills into a project, the UI kit's three
+  included; `npx skills add LuxAlgo/Vela` installs them from the repository.
+- **Plugins can give shell options a default.** `registerShellDefaults({ sidebar })` gives
+  every shell built afterwards the right-edge sidebar (or a composition of it) where its host
+  said nothing about it; the host's own value, `false` included, always wins, and shells
+  already built are untouched. It returns a disposer; `unregisterShellDefaults` and
+  `shellDefaults` complete it, as for `registerRendererDefaults`.
+- **The UI kit is its own package.** `@luxalgo/vela-ui` holds every component of the kit,
+  its design tokens and its icons, with one import path per component
+  (`@luxalgo/vela-ui/button`, `@luxalgo/vela-ui/select`), so a page or a plugin can use the
+  components without the chart and bundle only the ones it imports. Vela depends on it,
+  and `@luxalgo/vela/ui` keeps exporting what it did, renamed components under their old
+  names until the next release; the upgrading guide in the docs lists what to change, and
+  the few breaking changes below say what to do instead. A page that loads two copies of
+  the kit (a host whose dependencies resolve to two versions) still works as one: the copies
+  share the icons, the CSS written with `css`, element ids, the language of the kit's words
+  and the open popover.
+- **A context menu in the UI kit.** `createContextMenu({ target, items, onSelect })`
+  (`@luxalgo/vela-ui/context-menu`, also on `@luxalgo/vela/ui`) opens the dropdown menu's list
+  where it is asked for: a right-click on the target, a long press on a touch screen
+  (`longPress: false` turns it off where a long press already means something), or the
+  keyboard's context-menu key. `items` may be a function of the opening event, so the rows can
+  depend on the spot; a right-click an inner menu already answered is left to it. The chart,
+  status line, legend and object tree menus use it, and the object tree's opens on a long
+  press too.
+- **Release kit controls with the subtree they live in.** Controls that run a state machine
+  (checkbox, switch, number field, select, tabs, toggle group, tooltip, the color picker's
+  opacity) tie their teardown to their element. `disposeWithin(root)` releases every control
+  in a subtree you discard, whether or not you kept the handles, and a destroyed `Dialog`,
+  `Drawer` or `Popover` does it for its content; `buildFieldControl` also returns `destroy`.
+  The chart, indicator and drawing settings release their controls on every close and
+  rebuild, so opening them again and again no longer grows the page's memory or slows its
+  keyboard and pointer handling.
+- **Themes beyond dark and light.** `createTheme` builds a whole theme from a few choices:
+  a brand color (its readable ink derived), a radius scale, a font, any token by name, and
+  the settings each component declares (`components: { button: { radius: '2px' } }`,
+  checked by the typecheck). It also builds one from colors alone, reading light or dark
+  from the background. Pass it as `theme` or to `setTheme`, or add settings to a chart theme
+  of your own (`{ ...DARK_THEME, ui: { accent: '#7c3aed' } }`). `registerTheme` offers a
+  theme by id, next to Dark and Light in the chart settings. `checkTheme` lists what a
+  theme gets wrong (unknown tokens, components, settings and parts, colors it cannot derive
+  from, text with too little contrast), and `createTheme` warns about each, so a misspelled
+  name in a theme loaded from JSON is reported rather than ignored. A page using the kit
+  without Vela can link the built-in themes as plain CSS (`@luxalgo/vela-ui/themes/dark.css`).
+- **Restyle a component completely from the theme.** A component's `css` in the theme
+  restyles its parts (`components.button.css.root`, `components.button.css.icon`), written
+  with the `css` tag, now exported from `@luxalgo/vela/ui` with the typed tokens `t`,
+  wherever the theme applies and after every other layer of the kit, with `&` for the part's
+  variants and states. The parts are typed. CSS not written with the `css` tag, like a theme
+  loaded from a saved file, is left out unless the host passes `{ allowCss: true }`. The
+  gallery's "shadcn look" rebuilds shadcn's buttons and tabs this way, from a theme alone.
+- **Data components in the UI kit.** `@luxalgo/vela-ui` gains a sortable `DataTable` with a
+  sticky header, `Stat` figures toned as a gain or a loss, `Kbd` keycaps, an `EmptyState`, a
+  `HoverCard` (a title, a shortcut, a description and rich content beside a control), a
+  `Sparkline`, a `Donut`, and three SVG charts with hover readouts: `BarChart`, `LineChart`
+  and `ScatterChart`. Their colors come from the theme, including the new `profit` and
+  `loss` tokens, which default to the candles' up and down colors. Buttons gain `up` and
+  `down` variants in the market's colors (buy and sell), a toggle option a `tone` that fills
+  it with one of them while it is on, and a tab an icon and a count (`setCount`).
+- **The UI kit ships its own reference.** `@luxalgo/vela-ui` carries, versioned with its
+  code, a manifest of every component (`@luxalgo/vela-ui/manifest.json`: its import, props,
+  variants, parts and their slots, settings, the tokens it reads, an example), the JSON
+  Schema of a theme written to a file (`@luxalgo/vela-ui/theme.schema.json`), its guides
+  (theming, what to change and where, writing a component) and an `llms.txt` index for
+  coding agents. All of it is generated from the source, so it cannot drift.
+- **A command line for the UI kit.** `npx @luxalgo/vela-ui add <component>` makes the kit a
+  direct dependency and prints the component's import; `--source` copies its source into
+  the project as a component of the project's own, which never styles the kit's, and
+  `diff` shows what changed upstream since. `check` finds a second installed copy of the
+  kit, copies behind the installed version, and mistakes in the project's theme file.
+- **A switch and an input group in the UI kit.** `@luxalgo/vela-ui/switch` is a sliding
+  on/off toggle with shadcn's props (`checked`, `defaultChecked`, `onCheckedChange`, `name`,
+  `value`, `required`), a compact `sm` size and a `destructive` variant whose track turns red
+  while on; given `checked` it is controlled and moves only through `setChecked`.
+  `@luxalgo/vela/ui` keeps `Switch` as the deprecated name of `Checkbox` for this release and
+  offers the new switch under that name once the alias is gone. `@luxalgo/vela-ui/input-group`
+  is an input with addons inside its border (an icon, a short text or a button, at its start
+  or end, or in a row above or below) that reports every keystroke (`onValueChange`). `Input`
+  takes a `type` (`search`, `email`, `password`, `url`, `tel`).
+- **The kit's CSS rules, for your CSS.** `@luxalgo/vela-ui/stylelint` is the stylelint config
+  the kit's own components are checked with (tokens through `t`, no raw colors, logical
+  directions, parts rather than class names); a project extends it for the components it
+  writes with the `css` tag. The gallery also gains a theme editor that re-themes every
+  component live and writes the matching `createTheme` call.
+
+### Changed
+
+- **The button, badge, tabs and toggle group are `create…` functions.** `createButton`,
+  `createBadge`, `createTabs` and `createToggleGroup` return a handle with the element and
+  its methods, like every other component, and tab and toggle items carry `value`, as every
+  other control does. `@luxalgo/vela/ui` keeps `Button`, `Badge`, `Tabs`, `ToggleGroup`,
+  `buttonController` and `badgeController` as deprecated wrappers for one release; `Tabs` and
+  `ToggleGroup` still take items with `id`. _(Breaking: `tabsController` and
+  `toggleGroupController` are gone, so build the control with `createTabs` or
+  `createToggleGroup`; code that types items as `TabItem` or `ToggleGroupItem` names their key
+  `value` instead of `id`.)_
+- **One scrollbar across the chart and its panels.** Every scroller inside the chart, its
+  dialogs, menus and panels, and the kit's components shows the same thin scrollbar: a
+  rounded thumb, no track, no arrows. The `scroll` token colors it, now the chart's border
+  color by default, and the new `scroll-size` token sets its width (5px). `overlayScrollbarCss`
+  draws the same bar for a scroller outside the chart. A page that sets `scrollbar-width` or
+  `scrollbar-color` on every element turns Chromium's native bar back on inside the chart;
+  leave Vela out of that rule.
+- **Rows plugins add to an axis menu show no icon.** The price and time axis menus are lists
+  of checkmarked settings, so a row a plugin adds there shows without its icon and lines up
+  with them; the chart's body menu keeps them.
+- **The sidebar's icons are the drawing toolbar's size**, 18px instead of 14px, so the two
+  rails read as one set.
+- **A kit button centers its content the same way with or without an icon**, and its label
+  stays on one line. Its icon is 16px at every size but `xs` (12px), so a small button's icon
+  is 16px instead of 13px and centered in an icon-only button.
+- **The kit's menu is `DropdownMenu`** (`@luxalgo/vela-ui/dropdown-menu`,
+  `createDropdownMenu`, `dropdownMenuController`, data-slots `dropdown-menu-content`,
+  `dropdown-menu-item` and the rest, settings `--vela-dropdown-menu-*`, theme
+  `components['dropdown-menu']`). Its rows keep the `MenuItemDescriptor` type, the format
+  plugins contribute to every menu. `@luxalgo/vela/ui` keeps `Menu`, `createMenu`,
+  `menuController` and their types as deprecated aliases for one release. With
+  `align: 'center'` a dropdown menu opens centered on its button, on whichever `side`.
+- **Three kit components take shadcn's names.** The square check box was called `Switch`;
+  it is `Checkbox` (`@luxalgo/vela-ui/checkbox`, `createCheckbox`, data-slots `checkbox` and
+  `checkbox-icon`, settings `--vela-checkbox-*`, theme `components.checkbox`). The one-line
+  text field is `Input` (`@luxalgo/vela-ui/input`, `createInput`, data-slots `input` and
+  `input-control`, theme `components.input`). The empty state is `Empty`
+  (`@luxalgo/vela-ui/empty`, `createEmpty`, data-slots `empty`, `empty-icon`,
+  `empty-title`, `empty-description`, theme `components.empty`). `@luxalgo/vela/ui` keeps
+  `Switch`, `createSwitch`, `switchController`, `TextField`, `createTextField`,
+  `textFieldController` and their types as deprecated aliases for one release.
+- **The kit's primitives take shadcn's props.**
+  - Every floating part (the popover and what opens on it: the select list, the color and
+    glyph pickers, the callout panel; the menu, the tooltip, the hover card) takes `side`,
+    `align`, `sideOffset`, `alignOffset`, `avoidCollisions`, `collisionPadding` and
+    `collisionBoundary`. A popover can now open on any side of its trigger, and flips to the
+    opposite side when its own lacks room; its content carries `data-side` and `data-align`.
+    Defaults are unchanged. A select takes them at its top level (`list` keeps its other
+    options), and the placement math (`placePopover`) and types live in the kit's root.
+  - Form controls: the switch takes `defaultChecked`, `onCheckedChange`, `name` and
+    `required`; the select takes `defaultValue`, `onValueChange`, `placeholder` (shown,
+    dimmed, until a pick), `name` and `required` (a hidden native select carries the value
+    to forms and their validation); the text field and text area take `defaultValue`,
+    `placeholder`, `name` and `required`; the number field takes `name` and `required`.
+  - The drawer takes a `direction` (`'bottom'` by default; `'top'`, `'right'`, `'left'`),
+    sliding in from that edge, with a pull toward it dismissing; a side drawer's right is the
+    inline end, mirrored in right-to-left layouts.
+  - Deprecated, kept for one release: the popover's and select list's `gap` and `boundary`,
+    the menu's and tooltip's `placement`, the hover card's `delay`, the switch's and the
+    select's `onChange`. Vela's own code uses the new names.
+- **Vela's chrome CSS is linted.** Every chrome stylesheet is a `css` template that writes
+  its `@layer vela.chrome`, reads the tokens through `t` and uses logical properties
+  (`inset-inline-start`, `margin-inline-end`…, the same in left-to-right layouts), and
+  `npm run lint` checks it with the kit's stylelint config (`.vela-*` classes allowed). The
+  violations it carried before the rules sit in `stylelint-baseline.json`, which may only
+  shrink (`npm run lint:css -- --update-baseline` after fixing some). The chrome's radii now
+  come from the radius tokens, so a theme that sets them reshapes the chrome too.
+- **`@luxalgo/vela-ui/css`, `@luxalgo/vela-ui/t` and `@luxalgo/vela-ui/stylelint/lint`.** The
+  `css` tag and the tokens have their own entries, for CSS written outside the kit; `lintCss`
+  runs the shared stylelint config, fails on a template postcss-lit skipped, and holds older
+  CSS to a baseline that only tightens.
+- **The color picker's opacity is a slider, on Zag's slider machine.** The knob has the
+  slider role, the translated "Opacity" name and its value as text ("45%"); with the focus
+  on it, the arrow keys step the opacity by 1%, Page Up/Down by 10%, Home/End to the ends.
+  `commit: 'live'` still commits every move and `commit: 'release'` once per drag or key, and
+  a typed percentage commits once. The swatches carry their color as a name and the current
+  one is `aria-pressed`. The picker looks the same.
+- **The select's list is a listbox, on Zag's listbox machine.** Every list built by
+  `fillSelectList` (the select, `openSelectList`, `toggleSelectList`) carries the listbox and
+  option roles; while it has the focus, the arrow keys and Home/End move the highlight, Enter
+  picks, and typing jumps to an option. The select's trigger announces the list
+  (`aria-haspopup`, `aria-expanded`), opens it with ArrowDown/ArrowUp too, moves the focus into
+  it and gets it back when the list closes. Other callers opt in with `focusList: true` (off
+  by default, so a trigger the user types in keeps the focus). A click still picks at once,
+  the current option included. `fillSelectList` now returns the function that releases the
+  list.
+- **The number field runs on Zag's number-input machine.** The field is now a text input
+  with `inputmode="decimal"` and the spinbutton role, carrying `aria-valuenow` and its bounds;
+  the arrow keys and Page Up/Down step it, and the steppers repeat while held. Its commit rules
+  are unchanged and still report at once: on blur or Enter (clamped), on every keystroke in
+  `live` mode, and an empty field means `emptyValue` in placeholder mode. Values show as plain
+  numbers (no grouping). A stepper pressed with a mouse now leaves the focus in the field; a
+  touch leaves it where it was. _(Breaking: the element is no longer `type="number"`, so read
+  the value from the field's `value` and `onChange`, not from `valueAsNumber`.)_
+- **The switch runs on Zag's switch machine.** Its root (`Switch.el`) is now a `<label>`
+  holding a hidden checkbox, the control that takes focus and carries the `id` given, so a
+  host's own `<label for>` still reaches it. The root carries its state as `data-state`
+  (`checked`, `unchecked`) and `data-disabled`, and shows the kit's focus ring on keyboard
+  focus only. It looks the same at rest and on hover; `onChange` still reports the user's
+  toggles at once, and `setChecked` still reports nothing. _(Breaking: `Switch.el` is the
+  label, no longer a `<button>`; set `disabled` through the options and read `checked`.)_
+- **The drawing toolbar runs the shell's full height once a layout region is in use.** A
+  shell with a full-height column panel, a right-edge element or a docked strip lays out as
+  a grid, and the drawing toolbar now has its own column there: from under the topbar to the
+  foot of the shell, beside the strips, the bottom bar and the strips under it, as the right
+  edge runs from top to foot. Docking any strip switches a shell with a drawing toolbar to
+  the grid. A covering strip and a maximized column panel cover the toolbar too. A shell
+  using no region keeps its plain column.
+- **Vela's own chrome CSS sits in `@layer vela.chrome`**, above the UI kit's components and
+  below Pro's and a theme's restyles, so CSS a host writes without a layer overrides it
+  without `!important` or specificity races. The public `injectStyles` stays unlayered.
+- **The UI kit states the browsers it supports**: Chrome and Edge 111, Firefox 113, Safari
+  16.2, the first with `color-mix()`, which its tints (destructive buttons, badges, the
+  selected tab) and parts of the chart's chrome already used. On older browsers those tints
+  show no fill.
+- **Theme tokens are a stylesheet rule.** The chart writes its theme once per page in the
+  `vela.theme` cascade layer, keyed by a `data-vela-theme` attribute, instead of inline
+  styles on every element of its chrome. A page's own CSS now overrides any token without
+  `!important` (`[data-vela-theme] { --vela-accent: … }`), and several themes still
+  coexist on one page. `applyThemeTokens` is deprecated in favor of `applyTheme`, which
+  also takes a theme from `createTheme`. _(Breaking: code that read a token from an
+  element's inline style reads it with `getComputedStyle` instead.)_
+- **Vela's CommonJS build loads the kit as an ES module.** `@luxalgo/vela-ui` ships as ES
+  modules only, so `require('@luxalgo/vela')` needs a Node version that can load them:
+  20.19 or 22.12 and later. _(Breaking: on an older Node, import Vela as an ES module or
+  upgrade Node.)_
+- **The UI kit's styles give way to yours.** Every component of `@luxalgo/vela/ui`, from
+  dialogs, drawers, menus and tooltips to selects, number inputs and color fields, keeps
+  its styles in the `vela.ui` cascade layer, so a page's own CSS overrides them without
+  `!important` or a more specific selector, and every part carries a `data-slot` to style
+  it by. Each component also has a `create…` function (`createDialog`, `createDropdownMenu`,
+  `createSelect`, …) next to its class, which keeps working, and dialogs take a `variant`
+  (`settings`, `form`) for the two settings cards. Hover and focus fades follow the kit's
+  motion tokens, and layouts mirror in right-to-left text. _(Breaking: a global rule your
+  page writes outside any layer, such as a reset of every `button` or `input`, now reaches
+  the kit's controls too; scope it away from Vela or move it into a layer of its own.)_
+
+### Fixed
+
+- **A theme's candle colors color the candles.** The `upColor` and `downColor` of a theme
+  (`colors.up` and `colors.down` in `createTheme`) only reached the interface: the candles
+  kept the brand green and red. They are now the candles' defaults: a chart starts on them,
+  and a theme switch moves the candles, wicks, borders and bars still on the previous
+  theme's colors to the new one's. A color set with the chart's `upColor` / `downColor`
+  options or in its settings stays, and "Reset defaults" returns to the current theme's
+  colors. The built-in dark and light themes share their candle colors, so they look as
+  before.
+- **Submenus open beside their menu.** A submenu (the price scale's Labels and Levels) covered
+  the edge of the menu it opened from, and more of it when it opened to the left near the
+  screen's edge; it now opens just past that edge, on whichever side has room, with its first
+  row level with the row that opened it.
+- **Menus stay inside a small chart.** A menu (the chart's right-click menu, the price
+  scale's) opened in a chart shorter than the menu no longer runs past the chart's edge and
+  scrolls the page or panel around it: it fits the room on the side it opens on and scrolls
+  inside itself.
+- **A plain dialog's footer is laid out.** A `Dialog` with a `footer` and no `variant` put
+  its buttons against the dialog's bottom and left edges; they now sit at the end, padded
+  like the body above them. The `settings` and `form` variants are unchanged.
+
+## [0.9.4]
+
+### Added
+
+- **Resize a rectangle from any side.** A selected rectangle now has eight handles: one on
+  each corner and one in the middle of each side. Drag a corner to resize the box in both
+  directions, or a side handle to move just that side, so you can stretch a zone to a new
+  high or extend it in time without touching its other edges.
+- **A toolbar on the shell's right edge.** `sidebar: true` gives the shell a toolbar on its
+  fourth side, beside the topbar, the charts and the bottom bar. It takes over the
+  side-panel toggles from the topbar and hosts the entries plugins register with
+  `registerWidgetAction({ target: 'sidebar' })`, which can show a pressed state (`active`)
+  and a badge (`ctx.sidebar.setBadge`). Plugins can hide and give back its entries at
+  runtime (`ctx.sidebar.setVisible`), as they do the topbar's, and anchor their own popovers
+  to their buttons, which carry `data-action-id` like the topbar's. Hosts lay its upper and
+  lower sections out with `{ top, bottom }`, as they compose the topbar. It is off by
+  default and desktop only: on the mobile layout the panels keep their menu rows and the
+  sidebar's entries join them.
+- **Buttons, tabs, toggle groups and badges in the UI kit.** `@luxalgo/vela/ui` now has
+  `createButton` (default, outline, secondary, ghost, destructive and link, in four
+  heights and their square icon sizes, with icons on either side and toggle states),
+  `createTabs` (an island, an underlined strip, and the filled, soft and vertical rail
+  looks, with keyboard navigation, tabs that can hide, and the full tabs semantics),
+  `createToggleGroup` (one choice among a few options, or several toggled on their own)
+  and `createBadge` (status labels and counts). Variant, size, part and prop names follow
+  shadcn's, and every part carries a `data-slot` to style it by. Tabs and toggle groups
+  run Zag state machines, which own their keyboard behavior and accessibility, so another
+  view layer can run the same machines and behave the same. Their styles sit in the
+  `vela.ui` cascade layer, so a page's own CSS overrides them without `!important`.
+- **The indicator settings, the symbol picker and the drawings drawer use them.** Their
+  tabs and the settings dialogs' buttons look as before. The indicator settings tabs now
+  answer the arrow keys, announce themselves as tabs with their panels, and brighten on
+  hover as they were meant to.
+- **Plugins can shape the shell's chrome without touching its markup.** A plugin can hide
+  the shell's own topbar items at runtime (`ctx.topbar.setVisible('alerts', false)`), which
+  also removes their row in the mobile menu, their bottom-bar stop and their keyboard
+  shortcut, and gives them back the same way. It can read the side-panel dock (which panels
+  it holds, which one is open or maximized) and follow its changes (`ctx.panels`). A side
+  panel can draw its own header (`registerSidePanel({ header: 'none' })`) and close itself
+  from it. On the mobile layout, a contributed bottom-bar button whose condition depends on
+  the layout now appears or leaves when the shell switches layouts, and contributed buttons
+  carry their action's id for styling.
+- **Plugins can lay out full-height panels, a rail and covering strips.** A side panel can
+  take the full height of the shell beside the topbar, the charts and the bottom bar
+  (`registerSidePanel({ placement: 'column' })`), which all narrow to make room. A plugin
+  can dock an element at the shell's outer right edge for a rail (`ctx.dockEdge`), dock a
+  strip under the bottom bar (`ctx.dockStrip(el, { position: 'below-bottombar' })`), and lay
+  a docked strip over the whole chart column and back (`cover`), leaving full-height panels,
+  the rail and the mobile bottom bar uncovered. A shell that uses none of these keeps its
+  layout exactly as before.
+
+### Changed
+
+- **A drawing's settings open beside its toolbar.** The settings panel now opens right next
+  to the drawing's toolbar, where its gear is, instead of at the far edge of the chart. It
+  takes the side of the toolbar away from the drawing when there is room, so the drawing
+  stays in view as you edit it, and it stays inside the chart, scrolling when the chart is
+  short.
+- **The object tree's group button starts a group with nothing selected.** It used to stay
+  dim until you picked drawings in the panel. With nothing picked it now adds an empty
+  "Group N" at the top of the main chart, with its name ready to edit and a "Drag drawings
+  here" hint; drag drawings onto it to fill it. With drawings picked it groups them, as
+  before. An empty group waits for its first drawing, then behaves like any other group and
+  goes away once its last drawing leaves.
+
+### Fixed
+
+- **Resetting the chart view keeps your margins.** "Reset chart view" in the chart menu
+  placed the newest bar against the price axis and ignored the right margin set in the
+  chart settings. It now leaves that margin past the newest bar, as scrolling to the latest
+  bar does. So do the range buttons in the bottom bar and `setVisibleRangePreset`. The
+  Alt+R key now resets the view as the menu row does, so a price scale you dragged fits the
+  data again, with the top and bottom margins.
+
+## [0.9.3]
+
+### Added
+
+- **Know which language runs each script.** An indicator handle now tells which
+  scripting language runs it, in `language`: the language you added it with, or the
+  chart's `defaultLanguage`. It is available as soon as `addIndicator` returns, stays the
+  same after `updateCode`, and is absent on native indicators. Legend actions and legend
+  callouts receive it too, so an action that only suits one language, such as opening
+  that language's editor, can show only on the scripts it supports.
+
+- **A strategy's risk-adjusted and benchmark figures.** A strategy's state can now carry
+  its compound annual growth (`cagr`), its Sharpe and Sortino ratios (`sharpe`,
+  `sortino`) and the buy-and-hold benchmark (`buyHoldPnl`, `buyHoldPct`,
+  `outperformance`), so a dashboard shows the figures the engine computed over every
+  bar. All are optional: an engine that does not compute them leaves them out, and
+  nothing changes for existing engines or hosts.
+
+## [0.9.2]
+
+### Added
+
+- **Scripting engines know the chart's trading session.** Every execution request now
+  carries the session the chart shows in `market.session` (`'regular'` | `'extended'`;
+  absent on a chart without one), so an engine that computes on its own copy of the
+  market works on the same bars as the chart. Switching the session restarts every
+  script with the new value. Engines that ignore the field behave exactly as before.
+
+## [0.9.1]
+
+### Added
+
+- **Scale price chart only.** A new option in the price axis's right-click menu (and the
+  Scales and lines settings tab) fits the price scale to the candles alone, so an indicator
+  that plots far from price no longer squashes the chart; its plots and drawings stay where
+  they are and simply run off the edge. Set it in code with the `scalePriceOnly` feature; it
+  is saved with the chart settings.
+
+- **The status line keeps the parts you choose.** Turning the symbol name, market status,
+  OHLC values, bar change values or symbol logo on or off, from the chart settings' Status
+  line tab or the status line's right-click menu, now saves with the chart, so a reload or
+  a saved layout brings the status line back as you left it.
+
+### Fixed
+
+- **Daily, weekly and monthly bars keep their date in every time zone.** In a time zone
+  behind UTC, such as New York or Exchange for futures, each bar on a daily or coarser
+  chart showed one day early: Friday's bar read Thursday, Monday's read Sunday. A bar of a
+  day or longer now always shows its own trading date, on the time axis and grid, in the
+  crosshair label, the data window and drawing points, whatever time zone you pick.
+  Switching the time zone on such a chart no longer moves any label; intraday charts
+  follow the chosen zone as before.
+
+## [0.9.0]
+
+### Added
+
+- **Charts that speak your users' language.** A chart, a workspace and the widget take a
+  `locale`, and `setLocale()` switches it at runtime without re-running indicators, then
+  emits `locale:changed`. The price and time axes, the crosshair, the last-price label and
+  its countdown, the legend and the data window format their numbers and dates for the
+  locale, with its separators, month names and abbreviations, while keeping Western digits,
+  the Gregorian calendar and a 24-hour clock in every language unless you choose otherwise
+  (`numberingSystem`, `hourCycle`). The date picker names months and weekdays in the locale
+  and starts its weeks on the locale's first day (`weekStart`). Interface text comes from
+  locale packs you register with `registerLocale()`, and anything a pack leaves out reads in
+  English; `messages` rewords any message, and `formatters` replaces any number or date
+  format. `direction: 'rtl'` or `'auto'` marks the chrome right to left, while the plot keeps
+  time running left to right with the price axis on the right. Plugins declare their own text
+  with `msg()` and read the chart's translator as `ctx.i18n`, and in renderer layers as
+  `args.i18n`. With none of these options set, a chart looks exactly as before. The new
+  Localization guide covers it all.
+- **The whole chart interface can be translated.** The top and bottom bars, menus, dialogs and
+  panels, the built-in indicators with their inputs and plots, the drawing tools with their
+  settings and on-chart labels, the chart settings, time zone names, keyboard shortcut names,
+  toasts and the names screen readers announce all read from locale packs now, and a
+  language switch relabels what is on screen at once. The status line and the bottom bar's
+  clock format their numbers for the locale. Saved layouts keep their values in English, so
+  a layout opens the same in every language. The labels you contribute (actions, side
+  panels, legend actions and callouts, layouts, key bindings, indicator inputs) accept
+  messages too, while what you read back, such as `buildToolbar()` and `layouts()`, stays
+  plain text in the language of the translator you pass.
+- **Ready-made translations in 19 languages.** Import a language pack from
+  `@luxalgo/vela/locales/<tag>`, register it with `registerLocale()` and set the locale: the
+  whole interface reads in Arabic, Chinese (Simplified and Traditional), French, German,
+  Hebrew, Hindi, Indonesian, Italian, Japanese, Korean, Malay, Polish, Brazilian Portuguese,
+  Russian, Spanish, Thai, Turkish or Vietnamese, with product names, tickers and Western
+  digits kept as they are. Arabic and Hebrew mirror the chrome with `direction: 'auto'`
+  while the plot keeps reading left to right. A page loads only the languages it imports,
+  and a browser's regional tag reads the closest one: `zh-TW` reads Traditional Chinese,
+  `pt-PT` Brazilian Portuguese, `es-MX` Spanish. The indicator picker finds an indicator by
+  its short name, such as RSI, and in a translated interface by its English name too. The
+  translations are machine-drafted, then checked in an independent review pass;
+  corrections are welcome as pull requests.
+
+### Changed
+
+- **Clearer English across the chart interface.** Menus and tooltips say "panel" where they
+  said "pane" ("Move to panel", "Panel 2"), dialogs confirm with "OK", and settings labels
+  use sentence case. Pivot Points name every pivot type in the chart's language and write
+  the Fibonacci ratios with the locale's decimal separator. The Relative Volatility Index
+  names its zone colors Overbought and Oversold, and the Ulcer Index calls its level a stress
+  threshold, since it raises no alert. The position tool shows the amount at risk as a plain
+  number, since the account balance has no currency. On phones, the drawing pill shows the
+  magnet's strength as bars instead of a letter. What hosts read back, such as plot names
+  and saved option values, stays as it was.
+- **The English-only formatting helpers are deprecated.** `fmtPrice` and `fmtChange` from
+  `@luxalgo/vela/widget`, and the date picker's `MONTH_LABELS` and `WEEKDAY_LABELS` from
+  `@luxalgo/vela/ui`, keep working and keep returning English. Format through a chart's
+  `i18n.format` instead, and read the picker's names from its controller, which follows the
+  `i18n` option.
+- **Contributed labels are typed as messages.** The labels, titles and tooltips you register
+  (actions, side panels, legend actions, chart-type settings and the like) are now typed
+  `MessageLike`: a plain string or a `msg()`. Registering plain strings works as before.
+  _(Breaking: code that reads such a field back and treats it as a string, for example a
+  `legendActions()` tooltip, no longer type-checks. Resolve it with `ctx.i18n.t()` first.)_
+
+### Fixed
+
+- **Keyboard shortcuts work on every keyboard layout.** On a layout of another script, such
+  as Russian, Greek or Arabic, the chart's shortcuts did nothing: Ctrl+Z typed `я` and never
+  undid. They now follow the physical key there, while Latin layouts keep their own letters.
+  Typing a letter of any script on the chart opens symbol search, and keystrokes an input
+  method is composing no longer open it.
+- **Text in Thai, Chinese or Japanese wraps inside drawings.** A note or box label written in
+  a script without spaces ran past its box as one line; it now wraps between words. Long
+  alerts in the alerts menu and a mark's letters are cut between characters, never through
+  one.
+- **Measurements of a single bar say "1 bar".** The measure tool, the ruler and the info line
+  read "1 bars" for a one-bar span.
+- **Charts keep numbers in reading order inside right-to-left pages.** On a page that reads
+  right to left, such as an Arabic or Hebrew app, the chart moved signs and percent signs to
+  the far end of their numbers: the price scale read `7.14%-`, the status line
+  `(0.08%+) 44.71+`, and the Volume legend ran its name into its value. The chart area now
+  reads left to right in every page, as its time axis already did: price and time labels,
+  crosshair labels, script labels and tables, drawing text and the measuring ruler keep their
+  order, and so does text that plugins paint on the chart. The values in the status line, the
+  indicator legend and the data window keep their sign in front of the number, while the rows
+  around them still follow the page. Pages that read left to right look exactly as before.
+
+## [0.8.5]
+
+### Added
+
+- **Size panes from code.** `chart.panes.setHeightWeight(paneId, weight)` sets how much of the
+  chart's height a pane takes, relative to the others: the price pane starts at 3 and each
+  indicator pane at 1, so a weight of 6 on the price pane next to two indicator panes gives it
+  three quarters of the height. `chart.panes.list()` now reports each pane's `heightWeight`, and
+  `pane:changed` fires when a pane's size changes, including when the user lets go of a pane
+  separator, and when a new indicator creates its pane, so a host can save the layout and keep
+  its own pane controls in step without polling.
+- **Bring an overlay in front of the candles from its legend.** New indicators start behind the
+  candles, so a line or a candle overlay on the price chart could be hidden under them. Its
+  legend row's **Move to** menu, and its right-click menu, now step it one layer at a time:
+  **Bring in front of price** or **Bring in front of** the indicator directly in front of it, and
+  **Send behind price** or **Send behind** the indicator directly behind it. Every other layer
+  keeps its place, and the order is saved with the chart. The legend now lists each pane's
+  indicators in their drawing order, front-most on top, the same order as the object tree.
+- **Clicks and the crosshair name the pane.** `onClick` now reports the pane that was clicked
+  and the value under the click on that pane's scale, alongside the bar time, and
+  `onCrosshairMove` reports the pane under the cursor. Both carry the pane's `paneId`, the same
+  id `chart.panes` uses, and right-click menu actions get it on `ctx.pointer` too, so a click
+  on one of several indicator panes can be told apart.
+- **Plugin indicators can wait for the full history.** A native indicator registered with
+  `waitsForHistory: true` does not compute while the chart's history is still loading: its
+  legend row shows a loading state, and it computes once, over every candle, when the history
+  is complete. A history extended later holds its previous output in place until the new
+  candles have all arrived. Without the flag, an indicator keeps computing as each part of the
+  history lands.
+- **Indicator plots can continue past the last candle.** A plot shifted forward, such as a
+  Pine Script `plot()` with a positive `offset`, now keeps drawing into the empty space to
+  the right of the latest candle instead of stopping at it. Fills between such plots follow
+  them, and the price scale keeps their values in view. Engines get this by emitting points
+  beyond the last bar, one per future bar; older engines are unaffected.
+
+### Changed
+
+- **Linear Regression is now two studies: an LSMA and a slope.** The Linear Regression
+  Curve opened an empty pane below the chart while its curve drew over the candles. It is
+  replaced by the **Least Squares Moving Average**, which draws on the price chart like the
+  other averages, colored by its slope and with a regression offset, and the **Linear
+  Regression Slope**, which plots the fit's change per bar in its own pane around a zero
+  line. Saved charts keep their study: a saved curve opens as an LSMA with the same length,
+  and a saved slope as a Linear Regression Slope.
+  _(Breaking: the `linear-regression` built-in type is gone. Add `lsma` or
+  `linear-regression-slope` instead.)_
+
+### Fixed
+
+- **Built-in indicators stay on their candles while history loads.** When older candles
+  arrived after the chart first painted, as they do while a symbol's history is still being
+  completed, a built-in study such as an EMA could slide back in time, end well before the last
+  candle, or vanish from view entirely, until the next price update or the end of the load.
+  The built-in studies now wait until the history has finished loading, showing a loading state
+  in their legend meanwhile, then compute once over every candle, the way script indicators do.
+  Volume still paints from the first candles. Plugin indicators no longer slide either, and
+  shortening the history from the chart settings leaves every indicator on its candles.
+- **Studies follow a switch to Heikin Ashi at once.** After switching the chart style to Heikin
+  Ashi, the built-in studies kept showing values computed from the regular candles until the
+  next price update. They now recalculate over the Heikin Ashi candles straight away, and over
+  the regular candles again when you switch back.
+- **Resized panes keep their size when indicators are added.** Dragging a pane separator, then
+  adding an indicator that draws on an existing pane (a moving average on the price chart, or
+  one merged into another indicator's pane), snapped the panes back to their default heights.
+  Pane sizes now stay until you change them.
+- **Candle overlays with gaps keep updating.** An indicator drawing its own candles or bars
+  (Pine Script's `plotcandle()` and `plotbar()`, or a custom engine) with no candle on some
+  bars — Pine Script's `show_last`, for one — painted the first time, then failed on its next
+  update: a live tick, an input change, a replay step. Such an indicator now keeps updating and
+  leaves those bars empty, and a candle with any missing price is skipped the same way.
+- **Plugin visuals clear the moment you switch markets.** Changing the symbol or timeframe on a
+  chart showing plugin-drawn data, such as a custom chart type or an indicator that paints its
+  own layer, could stack the old market's visuals in a single column at the right edge until
+  the new bars arrived, and data the old market was still loading could land on the new one
+  afterwards. The old market's visuals now disappear as soon as you switch, and nothing it was
+  still loading is drawn.
+
+## [0.8.4]
+
+### Added
+
+- **Drawing tools remember their settings.** Each tool now starts its next drawing from the
+  last one you styled: colors, widths, text styling and the tool's own settings, such as a Fib's
+  levels or a position's account size. Styling several drawings at once counts too. A
+  workspace or widget saves these settings in its state document, along with the magnet and
+  stay-in-drawing-mode, and shares them across every chart in the grid, so they survive a
+  reload. Read and restore the set with `chart.drawings.toolDefaults()` and
+  `setToolDefaults()`, follow changes on `drawing:defaults`, and send a tool back to its
+  factory look with `resetToolDefaults()`.
+- **A full settings panel for every drawing.** The gear on a drawing's toolbar, or a
+  double-click on the drawing, opens one panel with all of the tool's settings: its look, its own
+  options, its label, the price and time of each point, and the timeframes it shows on. Options
+  appear only when they apply, sections fold to a one-line summary, and Cancel puts the drawing
+  back as it was. The chart stays usable behind the panel.
+- **Styles for every tool.** Save a drawing's look as a named style and apply it to any drawing
+  of that tool in one click, with a live preview on hover. Line and area tools come with
+  ready-made styles. Styles are kept with the other tool settings; read and restore them with
+  `chart.drawings.toolTemplates()` and `setToolTemplates()`.
+- **Drawings can show on chosen timeframes.** Limit a drawing to intraday charts, to 1H and up,
+  or to any set of timeframes; other charts hide it. The limit is saved with the drawing as
+  `showOn`.
+- **Trend lines extend.** A trend line can run on past either point to the edge of the chart,
+  and its label can sit at the start, middle or end of the line, above or below it.
+- **Fib level sets.** The Fib retracement offers Classic, Extension and OTE level sets. Classic
+  shows the standard pullback ratios; Extension measures from the swing's start and projects
+  targets past its end; OTE marks the 0.62–0.79 entry zone with equilibrium at 0.5 and targets
+  beyond the swing. Every set keeps the whole ladder of levels, the unused ones switched off.
+  Retracement and extension levels can also run on to the chart's edge, show their ratio, their
+  price, both or neither, on the left or the right, and drop the tinted background between them.
+- **Price action tools.** A new Price Action section in the Fibonacci flyout holds three tools,
+  each placed with one click on a candle: **Fair Value Gap**, **Order Block** and **Liquidity**.
+  Each finds its zone or level on the candles and runs right until the event you choose (tested,
+  half-filled, filled, broken or swept), then marks it. A filled gap can flip once price closes
+  through it, and a broken order block can carry on as a breaker. In the settings panel, an option
+  that only matters in some modes appears only in them.
+
+### Changed
+
+- **One settings button.** The drawing toolbar's separate Levels, Position size and Settings
+  buttons are now a single Settings button that opens the full panel for every tool.
+- **Levels in a grid.** Fibs, Gann tools and Mach figures list every level in a two-column grid
+  of on/off, ratio and color. A new retracement or extension carries a longer ladder of levels,
+  with the familiar ones on. Level labels set before still show, but are no longer edited in the
+  panel.
+- **Labels stay readable over lines.** A drawing's label now carries a thin outline in the chart's
+  background color, so a line running through it no longer hides the words.
+
+### Fixed
+
+- **Arrow mark labels no longer cover the arrow.** Text on an Arrow Mark Up now sits
+  centered below the arrow, and text on an Arrow Mark Down sits centered above it, instead
+  of starting at the arrow's tip.
+- **The trend angle's degree readout no longer sits on its line.** On a rising line the
+  readout moved above the baseline, where the line runs, so the line crossed the digits.
+  It now sits on the side of the baseline the line leaves empty, with a halo that keeps it
+  legible over candles.
+- **Per-bar candle colors stay on their candles as an indicator updates.** The colors a
+  `plotcandle()` or `plotbar()` series sets for each bar were applied only when the
+  indicator was added. Later recalculations, such as each live tick, replaced the candles but
+  kept the old colors: a color change on an existing bar never showed, colors could land on
+  the wrong candles, and new candles kept the default up/down colors. Every recalculation now
+  repaints the candles with the colors it sets, and one that sets none clears the old ones.
+- **Your own candles are never moved by `live: true`.** A chart given its bars through
+  `data` with `live: true` used to nudge the last candle by up to 0.15% every second and
+  append made-up candles, so real data showed price movement that never happened. Bars
+  passed as `data` are now shown exactly as given. To stream real updates onto your own
+  bars, register a data provider that implements `subscribe`.
+
+## [0.8.3]
+
+### Added
+
+- **Custom price-axis ticks.** The new `priceAxis.ticks` option lets you supply the
+  price-axis ladder yourself, for example denser minor levels or emphasized round numbers.
+  It is called for each pane with the visible range, the pane height and the axis mode,
+  along with the default ticks to build on, and the axis labels and horizontal gridlines
+  both follow what it returns. A tick can be marked major, for a semibold label, or minor,
+  for a muted one. Change or clear it at runtime with
+  `chart.renderer.set('priceAxisTicks', fn)`; returning nothing keeps the default ticks.
+- **The veiled side of a bar pick can be styled.** While a `crosshairOverride` veils the
+  bars after the picked one, the chart places an element with the class `vela-shade-right`
+  over exactly that area, under the crosshair and above the candles. Style it with CSS, for
+  example `backdrop-filter: grayscale(1)` to turn those bars grey. It changes nothing until
+  you style it.
+- **Bar picks leave drawings alone.** While your interaction asks the user to pick a point
+  on the chart, `chart.renderer.set('drawingsInteractive', false)` keeps the pointer away
+  from the drawings: a press on a drawing, or with a drawing tool selected, pans or clicks
+  as on an empty chart and reaches `onClick`, so no drawing is selected, moved, placed or
+  erased by accident. The drawings stay on screen, and `true` restores them. The setting
+  is never saved with the chart.
+- **Right-click actions know where you clicked.** An action added to a chart's right-click
+  menu now receives `ctx.pointer` in its `when` and `run`: the price under the pointer (an
+  indicator value on a study pane), the time of the bar under it and the kind of pane, as
+  they were when the menu opened. In a multi-chart workspace it describes the chart you
+  right-clicked, so a Copy price row no longer has to follow every chart's crosshair. The
+  built-in rows of the chart menu now show icons (a row without one keeps its label in line
+  with theirs), and added rows sort together with them by their `order`: the built-in rows
+  sit at fixed ranks, published as `CONTEXT_MENU_BUILTIN_ORDER`, so an action without an
+  `order` lands after the built-in actions and `order: -100` puts it at the top.
+- **Menus, panels and dialogs can animate out with plain CSS.** As a menu, popover, dialog,
+  drawer, side panel, the layout picker or a drawing toolbar flyout closes, it now carries a
+  `data-closing` attribute and stays on screen, ignoring clicks, until the exit animation or
+  transition your stylesheet gives that attribute has played (one second at most). Reopening
+  it meanwhile brings it straight back. Without such a rule nothing changes and surfaces close
+  at once, as before.
+- **Know when a chart's style is about to change.** A chart now raises a
+  `priceStyle:change` event just before it repaints in a new style, whichever way the style
+  was changed: the style menu, the chart settings, a template, a restored state or your own
+  code. The chart still shows the old style while your listener runs, so you can capture
+  that frame and animate the switch. A `VelaWorkspace` reports the same switch as
+  `cell:priceStyle`, naming the one chart that changed.
+
+### Changed
+
+- **Settings… is now the last row of the right-click menus.** In the chart, price-axis and
+  time-axis menus, the settings entry moves below the rows that plugins add instead of
+  sitting above them. An action that should come after it can ask for an `order` above 1000.
+- **The layout button draws your grid, and dropdown icons sit in badges.** In a
+  multi-chart workspace, the topbar's layout button now draws the arrangement on screen,
+  including uneven ones such as one large chart beside two small ones, and updates with
+  every layout change. Icons in the chart-style dropdown, the drawing tool menus, and the
+  chart's right-click menu now sit in small rounded tiles that brighten on hover, and the
+  selected entry's tile is filled. The drawing tool menus share the drawing toolbar's
+  background and open a little apart from it, like the topbar dropdowns, and the layout
+  dropdown matches the other topbar dropdowns in color and in its distance from the bar.
+  Your own menus can use the same tiles with the `iconBadges` menu option.
+- **Style sync covers every chart look.** In a multi-chart workspace, the **Style** link
+  now also mirrors the settings dialog's Symbol tab: candle body, border and wick colors,
+  the bar, line, area and baseline styles, bar spacing and the animation switches. It also
+  carries the Canvas tab's margins, the session shading colors and the watermark toggles.
+  A candle-based chart type added by a plugin shares its candle colors too, while its own
+  settings stay with each chart. The chart type itself stays individual, so a candle chart
+  and a line chart keep their types and share their colors.
+
+### Fixed
+
+- **Events and indicator values stay off the price scale.** A timeline mark on a bar at
+  the chart's right edge, which happens often on a narrow screen or after scrolling back in
+  time, is now cut at the price scale like the candle beneath it instead of being drawn over
+  the scale's labels. An indicator legend row too long for a narrow chart now ends before
+  the price scale: its values are cut short with an ellipsis, and a title that does not fit
+  even on its own is shortened the same way.
+- **Synced drawings reach the charts a layout change adds.** With drawings sync on,
+  switching to a layout with more charts now copies the drawings already on the active
+  chart onto the new ones. The copies are linked like any synced drawing, so moving,
+  restyling or deleting any of them follows on the others, and they add no steps to the
+  new chart's undo history. A chart that comes back after a smaller layout hid it catches
+  up on the edits made in the meantime instead of showing stale copies.
+- **A flat price pane no longer freezes the tab.** When every bar in a pane sits on the
+  same price except for a rounding-error sliver (for example an EMA converging on a flat
+  value), the price axis now renders without ticks instead of hanging the tab.
+- **Drawing settings keep your edits when you reopen them.** Reopening the Levels dialog
+  of a Fibonacci tool from the same drawing toolbar now shows every change you made
+  earlier, instead of putting some levels back to older values. Cancel in a reopened
+  Levels, position-size or volume-profile dialog now only undoes what you changed since it
+  opened, rather than earlier edits too. The label field of a drawing likewise reopens with
+  the full text you typed.
+
+## [0.8.2]
+
+### Added
+
+- **Side panels can be maximized.** A panel registered with `maximizable: true` gets a
+  Maximize button in its header that spreads it over every chart of the shell, and a
+  Restore button to bring it back. The panel can also do it from code through its
+  header (`setMaximized`). Closing the panel restores it, so it always reopens at its
+  own size.
+- **Menus and panels tell you when they open and close.** Every menu, popover, dialog,
+  drawer and side panel now raises a `vela:surface-open` event when it appears and a
+  `vela:surface-close` event as it starts to close, while it is still on screen. Both bubble,
+  so one listener on the chart's container can follow all of its chrome, for example to
+  animate a menu out or keep your own UI in step, without watching the page for changes.
+- **Fib retracement has a Reverse option.** The Levels dialog of a Fib retracement now
+  has a Reverse toggle that puts level 0 on the first point instead of the second.
+
+### Changed
+
+- **Updating an indicator's code tells you how it went, and never breaks a working
+  script.** `handle.updateCode(source)` now returns a promise that resolves `{ ok, error }`
+  once the new code has computed, so an editor can show a busy state and the result
+  without guessing from events. A hidden indicator resolves as soon as the code compiles.
+  If the new code fails, whether it doesn't compile or fails as it runs, the previous code
+  comes back with its settings and keeps painting, and the error is reported as before.
+  A setting you changed survives the update, while one still at its default follows the
+  script's new default. The new code computes once, with its final settings.
+- **Fib retracement measures from the second point.** Level 0 now sits on the point you
+  place last and level 1 on the first, so the levels read as the pullback from the latest
+  swing. Turn on Reverse in the Levels dialog to get the previous layout. Retracements
+  already saved on a chart keep their current layout.
+- **A mouse drag stops where you release it.** Letting go of the chart after a drag no
+  longer carries it on with momentum, so a quick scrub back and forth lands exactly where
+  the pointer stopped. A finger flick on a touch screen still glides to a stop, and the
+  `animations.pan` option now governs that touch glide alone.
+
+### Fixed
+
+- **Dragging the chart keeps up with the mouse on high-resolution displays.** On a 4K or
+  Retina-class screen a drag could repaint only every second or third frame, so the chart
+  trailed the pointer and looked jittery. The native renderer no longer multisamples its
+  geometry canvas: lines were already smoothed in the shader, dot markers and round line
+  ends are now smoothed there too, so the picture is unchanged and a drag now repaints on
+  every frame, including on 120 Hz and 240 Hz displays.
+- **"Edit code" on a legend row opens the code the indicator runs now.** After an in-place
+  code update, a legend action still received the code the indicator was added with.
+- **Refreshing actions keeps open side panels as they are.** `refreshActions()` rebuilt
+  every contributed side panel, losing whatever it held (an editor's undo history and
+  error markers, for example). Panels whose registration did not change now stay mounted.
+- **Dragging a drawing that sits under the candles keeps up with the mouse.** While you
+  drag such a drawing (or a selection that includes one) it rides the top drawing layer,
+  so each pointer move repaints one small layer instead of re-rasterizing and re-uploading
+  a plot-sized texture through the data frame. It settles back under the candles on
+  release. Placing a new drawing no longer triggers that data repaint on every move either.
+- **Moving the pointer over the chart costs less.** The status line above the chart used to
+  re-measure its layout every time the crosshair moved to another bar. It now re-measures
+  only when the new values could change its width, and its digits share one width, so the
+  readout no longer shifts sideways as you sweep across bars.
+- **Keyboard focus comes back after a dialog is torn down.** When a host removed an open
+  dialog or drawer instead of closing it, focus was left on nothing and the next Tab started
+  from the top of the page. Focus now returns to the button that opened it.
+
+## [0.8.1]
 
 ### Changed
 
@@ -32,6 +1424,10 @@ All notable changes to Vela, newest first.
   slider was a static label. You can now click it and type a value from 0 to 100 (with or
   without the `%` sign), then press Enter or click away to apply it. Values outside the
   range are clamped, and text that isn't a number restores the current opacity.
+- **Time-axis year and month labels sit on the calendar.** When zoomed out to month,
+  quarter or year spacing, axis labels and grid lines now land on the first of the month
+  and on January 1, so a year label marks the start of the year it names instead of a date
+  a couple of weeks before it.
 
 ## [0.8.0]
 

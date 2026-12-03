@@ -1,5 +1,5 @@
-import type { Drawing, DrawingIntent, DrawingPoint, DrawingStyle, DrawingTypeKey, FreeAxis, Projector, SnapMode } from '../../../core/drawings';
-import { createDrawing, deserializeDrawing } from '../../../core/drawings';
+import type { Drawing, DrawingIntent, DrawingPoint, DrawingToolDefaults, DrawingTypeKey, Projector, SnapMode } from '../../../core/drawings';
+import { applyToolDefaults, createDrawing, deserializeDrawing } from '../../../core/drawings';
 import { topDrawingAt, HIT_TOLERANCE } from './DrawingHitTester';
 
 /** Pixels of motion before a press counts as a drag (vs a click → open settings). */
@@ -29,10 +29,10 @@ export interface InteractionDeps {
     /** A click (press+release, no drag) landed on a drawing → open its settings popup. */
     openSettings(id: string, x: number, y: number): void;
     /** Snap a data point to the nearest candle (time + OHLC), per the magnet mode + cursor pixel. */
-    snap(point: DrawingPoint, paneId: string, mode: SnapMode, cursorPx?: { x: number; y: number }): DrawingPoint;
-    /** The armed tool's last-used style (if any) — seeds the placement draft so its ghost
-     *  previews the last color/width, not the type default. */
-    lastStyle(): DrawingStyle | undefined;
+    snap(point: DrawingPoint, paneId: string, mode: SnapMode, cursorPx?: { x: number; y: number }, skipId?: string): DrawingPoint;
+    /** The armed tool's remembered settings (if any) — seed the placement draft so its ghost
+     *  previews them (color, width, fib levels…), not the type default. */
+    toolDefaults(): DrawingToolDefaults | undefined;
 }
 
 /** A drawing riding along with a body drag, with its anchors as they were at the press. */
@@ -125,7 +125,8 @@ export class DrawingInteraction {
             this.snapAt = null;
             return raw;
         }
-        const snapped = this.deps.snap(raw, paneId, mode, { x, y });
+        // A drawing being reshaped never snaps to its own points.
+        const snapped = this.deps.snap(raw, paneId, mode, { x, y }, this.state.kind === 'pressed' ? this.state.id : undefined);
         const changed = snapped.time !== raw.time || snapped.price !== raw.price;
         this.snapAt = changed ? { point: snapped, paneId } : null;
         return snapped;
@@ -168,7 +169,7 @@ export class DrawingInteraction {
     /** The pivot the free endpoint angle-snaps around while placing `draft`, or null when
      *  the tool is not a two-point segment (or no anchor is committed yet). */
     private placingPivot(draft: Drawing): DrawingPoint | null {
-        if (!ANGLE_SNAP_TYPES.has(draft.type)) return null;
+        if (!ANGLE_SNAP_TYPES.has(draft.type) && !draft.angleSnaps()) return null;
         return draft.anchors[draft.anchors.length - 1] ?? null;
     }
 
@@ -195,6 +196,13 @@ export class DrawingInteraction {
     /** The drawing being actively dragged (so its handles stay shown mid-drag), or null. */
     activeDragId(): string | null {
         return this.state.kind === 'pressed' && this.state.moved ? this.state.id : null;
+    }
+
+    /** The store drawings a live drag is moving — the pressed one and its riders — or none
+     *  before the drag passes the slop. A Ctrl-drag moves copies, so its sources stay put. */
+    movingIds(): ReadonlySet<string> {
+        if (this.state.kind !== 'pressed' || !this.state.moved || this.state.clones) return new Set();
+        return new Set([this.state.id, ...this.state.riders.map((r) => r.id)]);
     }
 
     /** The drawing under a press that has not been released yet (drag or click undecided), or null. */
@@ -234,19 +242,25 @@ export class DrawingInteraction {
             const point = pivot
                 ? this.resolveAngleSnapped(pivot, this.state.draft.paneId, x, y)
                 : this.resolve(x, y, this.state.draft.paneId, mode);
-            this.state.draft.anchors.push(this.placementAnchor(this.state.draft, point));
-            if (this.state.draft.anchors.length >= this.state.need) this.finalize();
+            const draft = this.state.draft;
+            draft.anchors.push(draft.placeAnchor(draft.anchors.length, point, proj, false));
+            if (draft.anchors.length >= this.state.need || draft.placementFinished()) this.finalize();
             else this.deps.changed();
             return;
         }
         const tool = this.deps.activeTool();
         if (tool) {
             const paneId = proj.paneIdAtY(y) ?? 'price';
-            const draft = createDrawing(tool, { paneId, anchors: [this.resolve(x, y, paneId, mode)], style: this.deps.lastStyle() });
+            const draft = createDrawing(tool, { paneId, anchors: [this.resolve(x, y, paneId, mode)] });
             if (!draft) return;
+            applyToolDefaults(draft, this.deps.toolDefaults());
+            // The first point goes through the type's placement hook like the later ones (the
+            // instance had to exist first to be asked).
+            const first = draft.anchors[0];
+            if (first) draft.anchors[0] = draft.placeAnchor(0, first, proj, false);
             this.state = { kind: 'placing', draft, need: draft.anchorSchema().max, cursor: null };
             // Fixed tools (max === min) finalize as soon as the count is met; variable/freehand wait for a gesture.
-            if (draft.placementMode() === 'click' && draft.anchors.length >= this.state.need) this.finalize();
+            if (draft.placementMode() === 'click' && (draft.anchors.length >= this.state.need || draft.placementFinished())) this.finalize();
             else this.deps.changed();
             return;
         }
@@ -350,13 +364,10 @@ export class DrawingInteraction {
         if (this.state.handle < 0) {
             this.dragBody(d, x, y);
         } else {
-            const a = d.anchors[this.state.handle]; // a handle snaps to the candle
-            if (a) {
-                // Shift on a two-point line re-locks the dragged endpoint's angle around the other one.
-                const pivot = shift && ANGLE_SNAP_TYPES.has(d.type) && d.anchors.length === 2 ? d.anchors[1 - this.state.handle] : undefined;
-                const point = pivot ? this.resolveAngleSnapped(pivot, d.paneId, x, y) : this.resolve(x, y, d.paneId, mode);
-                applyFree(a, point, d.anchorSchema().slots[this.state.handle]?.free ?? 'both');
-            }
+            // Shift on a two-point line re-locks the dragged endpoint's angle around the other one.
+            const pivot = shift && (ANGLE_SNAP_TYPES.has(d.type) || d.angleSnaps()) && d.anchors.length === 2 ? d.anchors[1 - this.state.handle] : undefined;
+            const point = pivot ? this.resolveAngleSnapped(pivot, d.paneId, x, y) : this.resolve(x, y, d.paneId, mode); // a handle snaps to the candle
+            d.dragHandle(this.state.handle, point);
             d.constrainHandleDrag(this.state.handle); // e.g. a position flips its reward/stop to stay opposed
         }
         this.deps.changed();
@@ -370,7 +381,8 @@ export class DrawingInteraction {
             const mode = this.state.draft.placementMode();
             if (mode === 'drag') {
                 // press-drag-release: the release point is the second anchor (e.g. a box's far corner)
-                if (this.state.cursor) this.state.draft.anchors.push(this.state.cursor);
+                const draft = this.state.draft;
+                if (this.state.cursor) draft.anchors.push(draft.placeAnchor(draft.anchors.length, this.state.cursor, this.deps.projector(), false));
                 if (this.state.draft.anchors.length >= this.state.draft.anchorSchema().min) this.finalize();
                 else this.discardPlacing(); // a bare click with no drag → nothing to keep
             } else if (mode === 'freehand') {
@@ -464,24 +476,17 @@ export class DrawingInteraction {
         if (this.state.kind !== 'placing') return null;
         const { draft, cursor } = this.state;
         if (!cursor) return draft.anchors.length >= 1 && draft.type === 'hline' ? draft : null;
-        return createDrawing(draft.type, { paneId: draft.paneId, anchors: [...draft.anchors, this.placementAnchor(draft, cursor)], style: draft.style });
+        const { paneId, style, text, props } = draft.serialize();
+        // The cursor goes through the type's placement hook as a PREVIEW, so the ghost shows
+        // the anchor a click here would store (a constrained point, a derived one).
+        const next = draft.placeAnchor(draft.anchors.length, cursor, this.deps.projector(), true);
+        return createDrawing(draft.type, { paneId, anchors: [...draft.anchors, next], style, text, props });
     }
 
-    /** Map a raw placement cursor to the anchor the drawing actually stores.
-     *  Parallel channel: its 3rd anchor is the parallel-line price measured AT THE
-     *  BASELINE MIDPOINT (its time is ignored). The cursor, though, sits near p2, so
-     *  storing it raw would read as an offset of ≈ half the baseline's price span and
-     *  snap the channel wide open. Instead measure the cursor's vertical gap from the
-     *  baseline at its own time and re-express that as the midpoint price, so the
-     *  channel line simply passes through the cursor. Every other type is unchanged. */
-    private placementAnchor(draft: Drawing, cursor: DrawingPoint): DrawingPoint {
-        if (draft.type !== 'parallelchannel' || draft.anchors.length !== 2) return cursor;
-        const a = draft.anchors[0]!;
-        const b = draft.anchors[1]!;
-        const span = b.time - a.time;
-        const baseAtCursor = span === 0 ? a.price : a.price + ((b.price - a.price) * (cursor.time - a.time)) / span;
-        const gap = cursor.price - baseAtCursor;
-        return { time: (a.time + b.time) / 2, price: (a.price + b.price) / 2 + gap };
+    /** How many points the placement in flight has committed (the step about to be clicked),
+     *  with its draft; null when nothing is being placed. */
+    placingStep(): { draft: Drawing; index: number } | null {
+        return this.state.kind === 'placing' ? { draft: this.state.draft, index: this.state.draft.anchors.length } : null;
     }
 
     /** Sample a freehand point while dragging (raw / unsnapped), capped at the path max. */
@@ -579,8 +584,3 @@ function rectsIntersect(a: PxRect, b: PxRect): boolean {
     return a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h && b.y <= a.y + a.h;
 }
 
-/** Move an anchor toward `pt`, honoring which axes its handle is free to move along. */
-function applyFree(anchor: DrawingPoint, pt: DrawingPoint, free: FreeAxis): void {
-    if (free === 'both' || free === 'x') anchor.time = pt.time;
-    if (free === 'both' || free === 'y') anchor.price = pt.price;
-}

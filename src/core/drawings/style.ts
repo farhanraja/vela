@@ -16,6 +16,10 @@ export interface DrawingStyle {
     fillOpacity?: number;
     arrowLeft?: boolean;
     arrowRight?: boolean;
+    /** Run the line past its first anchor to the chart edge (trend line). */
+    extendLeft?: boolean;
+    /** Run the line past its second anchor to the chart edge (trend line). */
+    extendRight?: boolean;
 }
 
 /** A drawing's editable text/annotation block. */
@@ -28,6 +32,21 @@ export interface DrawingText {
     vAlign: 'top' | 'center' | 'bottom';
     bold?: boolean;
     italic?: boolean;
+    /** Where a line's label sits along it (line tools). Absent: the middle of a two-point line,
+     *  the start of a horizontal ray, beside a horizontal line's handle. */
+    place?: 'start' | 'middle' | 'end';
+    /** Which side of the line its label sits on (line tools); absent = above. */
+    side?: 'above' | 'below';
+}
+
+/** Whether a stroke color explicitly has zero opacity. */
+export function isTransparentStrokeColor(color: string): boolean {
+    const value = color.trim().toLowerCase();
+    if (value === 'transparent' || /^#(?:[0-9a-f]{3}0|[0-9a-f]{6}00)$/.test(value)) return true;
+
+    const alpha = (/\/\s*([^()/]+)\)$/.exec(value)?.[1]
+        ?? /^(?:rgba?|hsla?)\([^,]+,[^,]+,[^,]+,([^,()]+)\)$/.exec(value)?.[1])?.trim();
+    return alpha === 'none' || (alpha !== undefined && Number.parseFloat(alpha) <= 0);
 }
 
 /** The default drawing accent — the Vela logo blue. */

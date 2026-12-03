@@ -182,6 +182,54 @@ describe('SidePanel placement', () => {
     });
 });
 
+describe('SidePanel maximize', () => {
+    it('a maximizable panel carries a header button that maximizes and restores it', () => {
+        const { root } = stubDoc();
+        const panel = new SidePanel(root as never, 'Editor', 'x-ed', { overlay: true, maximizable: true });
+        const el = panel.el as unknown as StubEl;
+        const button = find(panel.el as never, 'vela-panel-max')!;
+        expect(button).toBeDefined();
+        expect(button.title).toBe('Maximize');
+
+        panel.toggle(true);
+        button.fire('click');
+        expect(panel.maximized).toBe(true);
+        expect(el.dataset.maximized).toBe('1');
+        expect(button.title).toBe('Restore');
+        button.fire('click');
+        expect(panel.maximized).toBe(false);
+        expect(el.dataset.maximized).toBeUndefined();
+
+        // Closing restores it: a panel reopens at its own size.
+        panel.setMaximized(true);
+        panel.toggle(false);
+        expect(panel.maximized).toBe(false);
+        expect(el.dataset.maximized).toBeUndefined();
+    });
+
+    it('a panel not declared maximizable has no button and ignores the call', () => {
+        const { root } = stubDoc();
+        const panel = new SidePanel(root as never, 'Tree', 'x-tree');
+        expect(find(panel.el as never, 'vela-panel-max')).toBeUndefined();
+        panel.setMaximized(true);
+        expect(panel.maximized).toBe(false);
+    });
+
+    it('a contributed panel declares it and drives it through its header', () => {
+        const { root } = stubDoc();
+        const d = new PanelDock(root as never, { chrome: { setPanelButtons: () => {}, setPanelActive: () => {} }, context: () => ctx });
+        let header: Parameters<Parameters<typeof registerSidePanel>[0]['mount']>[2] | null = null;
+        const off = registerSidePanel({ id: 'm', title: 'M', icon: 'im', overlay: true, maximizable: true, mount: (_c, _b, h) => void (header = h) });
+        d.refresh();
+        expect(find(root, 'vela-panel-max')).toBeDefined();
+        header!.setMaximized(true);
+        expect(header!.maximized).toBe(true);
+        expect(find(root, 'vela-panel-m')!.dataset.maximized).toBe('1');
+        off();
+        d.refresh();
+    });
+});
+
 describe('registerSidePanel', () => {
     it('sorts by order, replaces by id, and unregisters through the disposer', () => {
         const mount = (): void => {};
@@ -354,7 +402,16 @@ describe('PanelDock', () => {
         d.toggle('x');
         d.refresh(); // a late registration elsewhere must not close the open panel
         expect(d.openId).toBe('x');
-        expect(mount).toHaveBeenCalledTimes(2); // rebuilt from the descriptor
+        expect(mount).toHaveBeenCalledTimes(1); // an unchanged descriptor stays mounted — its state survives
+
+        // A REPLACED descriptor (same id) is rebuilt, and the open column stays open.
+        const mount2 = vi.fn(() => ({ onChart }));
+        const off2 = registerSidePanel({ id: 'x', title: 'X2', icon: 'ix', mount: mount2 });
+        d.refresh();
+        expect(mount2).toHaveBeenCalledTimes(1);
+        expect(onChart).toHaveBeenCalledTimes(2); // the rebuilt panel binds to the current chart
+        expect(d.openId).toBe('x');
+        off2();
 
         off();
         d.refresh();
@@ -405,7 +462,75 @@ describe('PanelDock', () => {
         d.refresh();
         warn.mockRestore();
     });
+
+    it("a panel declared header: 'none' has no header row and closes through its header surface", () => {
+        const { root } = stubDoc();
+        const d = new PanelDock(root as never, { chrome: { setPanelButtons: () => {}, setPanelActive: () => {} }, context: () => ctx });
+        let close: (() => void) | null = null;
+        const off = registerSidePanel({
+            id: 'own',
+            title: 'Own header',
+            icon: 'io',
+            header: 'none',
+            mount: (_ctx, _body, header) => {
+                close = () => header.close();
+            },
+        });
+        d.refresh();
+        const panel = find(root, 'vela-panel-own')!;
+        expect(find(panel, 'vela-panel-header')!.hidden).toBe(true);
+        d.toggle('own', true);
+        expect(d.openId).toBe('own');
+        close!();
+        expect(d.openId).toBeNull();
+        // The default keeps the row.
+        const plain = new SidePanel(root as never, 'Plain', 'x-plain');
+        expect(find(plain.el as never, 'vela-panel-header')!.hidden).toBe(false);
+        off();
+        d.refresh();
+    });
+
+    it('a view lists every panel with the built-ins flagged, reports the open and maximized ones, and announces changes', () => {
+        const { dock: d } = dock();
+        const view = d.view();
+        let calls = 0;
+        const stop = view.onDidChange(() => void (calls += 1));
+        const off = registerSidePanel({ id: 'm', title: 'Max', icon: 'im', maximizable: true, mount: () => {} });
+        d.refresh();
+        expect(view.list()).toEqual([
+            { id: 'a', title: 'A', icon: 'ia', builtIn: true },
+            { id: 'b', title: 'B', icon: 'ib', builtIn: true },
+            { id: 'm', title: 'Max', icon: 'im', builtIn: false },
+        ]);
+        const afterAdd = calls;
+        expect(afterAdd).toBeGreaterThan(0); // a panel docked
+
+        d.toggle('m', true);
+        expect(view.openId()).toBe('m');
+        expect(calls).toBeGreaterThan(afterAdd);
+
+        const beforeMax = calls;
+        find(find(dockRoot(d), 'vela-panel-m')!, 'vela-panel-max')!.fire('click');
+        expect(view.isMaximized('m')).toBe(true);
+        expect(calls).toBe(beforeMax + 1);
+
+        d.toggle('m', false); // closing restores it
+        expect(view.openId()).toBeNull();
+        expect(view.isMaximized('m')).toBe(false);
+
+        stop();
+        const settled = calls;
+        d.toggle('a', true);
+        expect(calls).toBe(settled); // unsubscribed
+        off();
+        d.refresh();
+    });
 });
+
+/** The root a dock built by `dock()` mounts its panels in. */
+function dockRoot(d: PanelDock): StubEl {
+    return (d as unknown as { host: StubEl }).host;
+}
 
 describe('sanitizeState — panels', () => {
     const base = { version: 1, layout: '1', charts: [] };

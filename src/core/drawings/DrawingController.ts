@@ -2,18 +2,34 @@ import type { Unsubscribe } from '../util/types';
 import type { IChartRenderer } from '../ports/IChartRenderer';
 import type { TypedEventBus } from '../events/EventBus';
 import type { VelaEventMap } from '../events/types';
-import type { IDrawingsRendererPort, DrawingIntent, DrawingMode } from './port';
+import type { IDrawingsRendererPort, DrawingIntent, DrawingMode, DrawingSnapSource } from './port';
 import type { DrawingSeriesGateway } from './series';
 import type { DrawingsOption } from './toolbar';
-import { getDrawingType } from './registry';
+import { getDrawingType, onDrawingTypesChange } from './registry';
 import { buildToolbar } from './toolbar';
+import type { Translator } from '../i18n/types';
 import { DrawingStore } from './DrawingStore';
 import { DrawingHistory } from './DrawingHistory';
 import { createDrawing, deserializeDrawing } from './registry';
-import type { Drawing, DrawingTypeKey, SerializedDrawing } from './Drawing';
+import type { Drawing, DrawingReadoutRow, DrawingTypeKey, SerializedDrawing } from './Drawing';
 import type { SnapMode } from './geometry';
-import type { DrawingStyle } from './style';
-import { clonePlain, type DrawingsDocument } from './document';
+import { clonePlain, type DrawingGroup, type DrawingsDocument } from './document';
+import {
+    applyToolDefaults,
+    captureToolDefaults,
+    sameToolDefaults,
+    sanitizeToolDefaults,
+    sanitizeToolTemplates,
+    type DrawingToolDefaults,
+    type DrawingToolTemplate,
+} from './defaults';
+
+/** What a fresh, unstyled drawing of `d`'s type would remember — the factory look, keeping
+ *  `d`'s pane so a pane-dependent default compares like for like. */
+function factoryDefaults(d: Drawing): DrawingToolDefaults | undefined {
+    const fresh = createDrawing(d.type, { paneId: d.paneId });
+    return fresh ? captureToolDefaults(fresh) : undefined;
+}
 
 /** Optional seed for a programmatic {@link DrawingController.add}. */
 export interface AddInit {
@@ -41,18 +57,31 @@ export class DrawingController {
     private readonly history = new DrawingHistory();
     private readonly port: IDrawingsRendererPort | null;
     private readonly enabled: boolean;
+    /** The toolbar as last configured — re-read in the chart's language on {@link relocalize}. */
+    private toolbarOption: DrawingsOption | undefined;
     private activeTool: DrawingTypeKey | null = null;
     /** Mirror of the renderer's sticky magnet mode (the renderer default is 'off'). */
     private snapMode: SnapMode = 'off';
     /** When on, finishing a drawing leaves the tool armed (instead of one-shot disarm). */
     private stayInDrawingMode = false;
+    /** When on, the drawings belong to the chart's symbol: a switch to another one removes them. */
+    private clearOnSymbolChange = false;
     /** Mirror of the renderer-local mode (measure/eraser/none). */
     private mode: DrawingMode = null;
     /** FAVORITE tool types (insertion-ordered) — user prefs, not document data. */
     private favs = new Set<DrawingTypeKey>();
+    /** Favorites set while their type was not registered yet: starred once it is. */
+    private readonly pendingFavs = new Set<DrawingTypeKey>();
+    /** A registry change is waiting for its follow-up. */
+    private typesDirty = false;
+    /** The host's extra magnet targets. */
+    private readonly snapSources = new Set<DrawingSnapSource>();
     private selectedIds: string[] = []; // ordered; [0] is the primary (settings-popup) selection
     private clipboard: SerializedDrawing[] = []; // in-memory copy buffer (per chart)
-    private readonly lastStyle = new Map<DrawingTypeKey, DrawingStyle>(); // per-tool "last used" style
+    /** Per-tool remembered settings — the last drawing of each type the user styled seeds the next. */
+    private readonly defaults = new Map<DrawingTypeKey, DrawingToolDefaults>();
+    /** Per-tool saved looks ("styles"), in the order they were saved. */
+    private templates = new Map<DrawingTypeKey, DrawingToolTemplate[]>();
     private readonly subs: Unsubscribe[] = [];
 
     constructor(
@@ -60,17 +89,54 @@ export class DrawingController {
         private readonly events: TypedEventBus<VelaEventMap>,
         option: DrawingsOption | undefined,
         seriesGateway?: DrawingSeriesGateway,
+        /** The chart's translator: the toolbar reaches the renderer labelled in its language. */
+        private readonly i18n: () => Translator | null = () => null,
     ) {
         this.enabled = !!renderer.capabilities.userDrawings && !!renderer.userDrawingsPort;
         this.port = this.enabled ? renderer.userDrawingsPort! : null;
+        this.toolbarOption = option;
+        this.clearOnSymbolChange = typeof option === 'object' && option.clearOnSymbolChange === true;
         if (this.port) {
-            const { definition, visible } = buildToolbar(option);
+            const { definition, visible } = buildToolbar(option, this.i18n());
             this.port.setToolbar(definition);
             this.port.showToolbar(visible);
             if (seriesGateway) this.port.setSeriesGateway?.(seriesGateway);
             this.subs.push(this.port.onDrawingIntent((i) => this.onIntent(i)));
             this.subs.push(this.store.onChange(() => this.sync()));
         }
+        this.subs.push(onDrawingTypesChange(() => this.onTypesChanged()));
+    }
+
+    /** The registry changed. A plugin registers its tools in a row, so the follow-up runs
+     *  once, after the calls that are already on the stack. */
+    private onTypesChanged(): void {
+        if (this.typesDirty) return;
+        this.typesDirty = true;
+        queueMicrotask(() => {
+            if (!this.typesDirty) return;
+            this.typesDirty = false;
+            this.refreshTypes();
+        });
+    }
+
+    /** Follow the registry now: the toolbar lists the registered tools, the placed drawings
+     *  are rebuilt from their records (a placeholder becomes the real drawing once its type
+     *  exists), and favorites that were waiting for their tool are starred. */
+    refreshTypes(): void {
+        this.typesDirty = false;
+        this.port?.setToolbar(buildToolbar(this.toolbarOption, this.i18n()).definition);
+        if (this.activeTool && !getDrawingType(this.activeTool)) this.setTool(null);
+        this.store.refreshTypes();
+        const known = [...this.favs].filter((t) => getDrawingType(t) != null);
+        const waiting = [...this.pendingFavs].filter((t) => getDrawingType(t) != null);
+        for (const t of this.favs) if (!getDrawingType(t)) this.pendingFavs.add(t);
+        for (const t of waiting) this.pendingFavs.delete(t);
+        if (waiting.length > 0 || known.length !== this.favs.size) {
+            this.favs = new Set([...known, ...waiting]);
+            this.pushFavorites();
+        }
+        this.pushTemplates();
+        this.events.emit('drawing:types', {});
     }
 
     /** Whether the active renderer supports interactive drawings. */
@@ -83,9 +149,10 @@ export class DrawingController {
         if (!this.port) return;
         const changed = type !== this.activeTool;
         this.activeTool = type;
-        // Seed the renderer's placement preview with the tool's last-used style so the
-        // ghost matches what will be committed (the `create` intent re-applies it too).
-        this.port.setActiveTool(type, type ? this.lastStyle.get(type) : undefined);
+        // Seed the renderer's placement preview with the tool's remembered settings so the
+        // ghost matches what will be committed (the `create` intent re-applies them too).
+        const defaults = type ? this.defaults.get(type) : undefined;
+        this.port.setActiveTool(type, defaults?.style as SerializedDrawing['style'] | undefined, defaults);
         // Announce every ACTUAL change — arm, one-shot tool-finished, or programmatic —
         // so external toolbars (a workspace's shared bar) reflect the armed tool.
         if (changed) this.events.emit('drawing:tool', { type });
@@ -155,9 +222,12 @@ export class DrawingController {
         this.pushFavorites();
     }
 
-    /** Replace the whole favorite set (bulk restore) — unknown types are dropped. */
+    /** Replace the whole favorite set (bulk restore) — unknown types are left out, and
+     *  starred if their type is registered later (a plugin that loads after the restore). */
     setFavorites(types: readonly DrawingTypeKey[]): void {
         const next = types.filter((t) => getDrawingType(t) != null);
+        this.pendingFavs.clear();
+        for (const t of types) if (!getDrawingType(t)) this.pendingFavs.add(t);
         if (next.length === this.favs.size && next.every((t) => this.favs.has(t))) return;
         this.favs = new Set(next);
         this.pushFavorites();
@@ -169,8 +239,100 @@ export class DrawingController {
         this.events.emit('drawing:favorites', { favorites: list });
     }
 
+    /** Every tool's remembered settings, by type (plain JSON — persist it as-is). */
+    toolDefaults(): Partial<Record<DrawingTypeKey, DrawingToolDefaults>> {
+        const out: Partial<Record<DrawingTypeKey, DrawingToolDefaults>> = {};
+        for (const [type, d] of this.defaults) out[type] = clonePlain(d);
+        return out;
+    }
+
+    /** Replace every tool's remembered settings (restoring persisted prefs). Malformed entries
+     *  are dropped; an unchanged set is a no-op and emits nothing. An entry for a type that
+     *  is not registered is kept as it is, for the day the type is. */
+    setToolDefaults(map: Readonly<Record<string, unknown>> | null | undefined): void {
+        const next = new Map<DrawingTypeKey, DrawingToolDefaults>();
+        for (const [type, raw] of Object.entries(map ?? {})) {
+            const d = sanitizeToolDefaults(raw);
+            if (d) next.set(type as DrawingTypeKey, clonePlain(d));
+        }
+        const changed = new Set<DrawingTypeKey>([...this.defaults.keys(), ...next.keys()]);
+        for (const type of [...changed]) if (sameToolDefaults(this.defaults.get(type), next.get(type))) changed.delete(type);
+        if (changed.size === 0) return;
+        this.defaults.clear();
+        for (const [type, d] of next) this.defaults.set(type, d);
+        if (this.activeTool && changed.has(this.activeTool)) this.setTool(this.activeTool); // re-seed the placement preview
+        for (const type of changed) this.events.emit('drawing:defaults', { type });
+    }
+
+    /** Forget a tool's remembered settings (every tool's when `type` is omitted) — new drawings
+     *  start from the factory defaults again. */
+    resetToolDefaults(type?: DrawingTypeKey): void {
+        const types = type ? (this.defaults.has(type) ? [type] : []) : [...this.defaults.keys()];
+        for (const t of types) {
+            this.defaults.delete(t);
+            this.events.emit('drawing:defaults', { type: t });
+        }
+    }
+
+    /** Every tool's saved looks, by type (plain JSON — persist it as-is). */
+    toolTemplates(): Partial<Record<DrawingTypeKey, DrawingToolTemplate[]>> {
+        const out: Partial<Record<DrawingTypeKey, DrawingToolTemplate[]>> = {};
+        for (const [type, list] of this.templates) out[type] = clonePlain(list);
+        return out;
+    }
+
+    /** Replace every tool's saved looks (restoring persisted prefs). Malformed entries are
+     *  dropped; an unchanged set is a no-op and emits nothing. The looks of a type that is
+     *  not registered are kept as they are, for the day the type is. */
+    setToolTemplates(map: Readonly<Record<string, unknown>> | null | undefined): void {
+        const next = new Map<DrawingTypeKey, DrawingToolTemplate[]>();
+        for (const [type, raw] of Object.entries(map ?? {})) {
+            const list = sanitizeToolTemplates(raw);
+            if (list.length > 0) next.set(type as DrawingTypeKey, list);
+        }
+        const changed = [...new Set<DrawingTypeKey>([...this.templates.keys(), ...next.keys()])].filter(
+            (t) => JSON.stringify(this.templates.get(t) ?? []) !== JSON.stringify(next.get(t) ?? []),
+        );
+        if (changed.length === 0) return;
+        this.templates = next;
+        this.pushTemplates();
+        for (const type of changed) this.events.emit('drawing:templates', { type });
+    }
+
+    /** Save the given settings as a named look for a tool (a same-named one is replaced). */
+    saveToolTemplate(type: DrawingTypeKey, name: string, settings: DrawingToolDefaults): void {
+        if (!getDrawingType(type)) return;
+        const [entry] = sanitizeToolTemplates([{ name, settings }]);
+        if (!entry) return;
+        const list = (this.templates.get(type) ?? []).filter((t) => t.name !== entry.name);
+        this.templates.set(type, [...list, clonePlain(entry)]);
+        this.pushTemplates();
+        this.events.emit('drawing:templates', { type });
+    }
+
+    /** Delete a tool's saved look by name. */
+    removeToolTemplate(type: DrawingTypeKey, name: string): void {
+        const list = this.templates.get(type);
+        if (!list?.some((t) => t.name === name)) return;
+        const rest = list.filter((t) => t.name !== name);
+        if (rest.length > 0) this.templates.set(type, rest);
+        else this.templates.delete(type);
+        this.pushTemplates();
+        this.events.emit('drawing:templates', { type });
+    }
+
+    private pushTemplates(): void {
+        this.port?.setToolTemplates?.(this.toolTemplates());
+    }
+
     setToolbar(option: DrawingsOption): void {
-        this.port?.setToolbar(buildToolbar(option).definition);
+        this.toolbarOption = option;
+        this.port?.setToolbar(buildToolbar(option, this.i18n()).definition);
+    }
+
+    /** The chart's language changed: hand the renderer the toolbar relabelled in it. */
+    relocalize(): void {
+        this.port?.setToolbar(buildToolbar(this.toolbarOption, this.i18n()).definition);
     }
 
     /** Display (or clear) another chart's in-progress placement as a ghost — silently
@@ -187,21 +349,23 @@ export class DrawingController {
     // ── programmatic CRUD (facade-facing) ── each is one undo step
     add(type: DrawingTypeKey, init: AddInit = {}): Drawing | null {
         if (!this.enabled) return null;
-        const last = this.lastStyle.get(type);
-        const style = { ...(last ?? {}), ...(init.style ?? {}) } as SerializedDrawing['style'] | undefined;
+        const defaults = this.defaults.get(type);
         const d = createDrawing(type, {
             id: this.store.nextId(),
             paneId: init.paneId ?? 'price',
             anchors: init.anchors,
-            style,
             text: init.text,
-            props: init.props,
             zIndex: init.zIndex ?? this.startZ(type, init.paneId ?? 'price'),
         });
         if (!d) return null;
+        // The tool's remembered settings first, then whatever the caller passed explicitly.
+        applyToolDefaults(d, defaults);
+        if (init.style) d.style = { ...d.style, ...init.style };
+        if (init.text) d.text = { ...(d.text ?? init.text), ...init.text };
+        if (init.props) d.applyProps(init.props);
         this.history.record(this.store.serialize());
         this.store.add(d);
-        this.captureStyle(d.id);
+        this.captureDefaults(d.id);
         this.events.emit('drawing:created', { id: d.id });
         return d;
     }
@@ -219,9 +383,8 @@ export class DrawingController {
         const cur = patch.style ? this.store.get(id) : undefined;
         const resolved =
             patch.style && cur ? { ...patch, style: { ...cur.style, ...patch.style } } : patch;
-        if (this.store.update(id, resolved)) {
+        if (this.updateDrawing(id, resolved)) {
             this.history.record(before);
-            this.captureStyle(id);
             this.events.emit('drawing:edited', { id });
         }
     }
@@ -230,7 +393,7 @@ export class DrawingController {
     updateMany(patches: ReadonlyArray<{ id: string; patch: Partial<SerializedDrawing> }>): void {
         this.history.begin(this.store.serialize());
         for (const { id, patch } of patches) {
-            if (this.store.update(id, patch)) {
+            if (this.updateDrawing(id, patch)) {
                 this.history.markDirty();
                 this.events.emit('drawing:edited', { id });
             }
@@ -241,6 +404,34 @@ export class DrawingController {
     /** Delete several drawings as ONE undo step (the public face of {@link deleteMany}). */
     removeMany(ids: readonly string[]): void {
         this.deleteMany(ids);
+    }
+
+    /** Delete every drawing as ONE undo step, and every group with them: a group that was
+     *  empty all along would otherwise outlive the drawings. */
+    clear(): void {
+        this.deleteMany(this.store.serialize().drawings.map((d) => d.id));
+        this.setGroups([]);
+    }
+
+    /** Whether a symbol change empties the chart of its drawings (see {@link onSymbolChange}). */
+    getClearOnSymbolChange(): boolean {
+        return this.clearOnSymbolChange;
+    }
+
+    setClearOnSymbolChange(on: boolean): void {
+        this.clearOnSymbolChange = on;
+    }
+
+    /**
+     * The chart is switching to another symbol. With {@link setClearOnSymbolChange} on, its
+     * drawings belonged to the symbol it leaves: they go the way a replaced document does,
+     * with the undo history and no `drawing:removed`, since the user removed nothing.
+     */
+    onSymbolChange(): void {
+        if (!this.clearOnSymbolChange) return;
+        // An empty group belongs to the symbol too: a chart with one and no drawings is not empty.
+        const doc = this.store.serialize();
+        if (doc.drawings.length > 0 || (doc.groups?.length ?? 0) > 0) this.replace(null, 'symbol');
     }
 
     setLocked(id: string, v: boolean): void {
@@ -310,12 +501,16 @@ export class DrawingController {
     // ── undo / redo (core-owned; works even without renderer support) ──
     undo(): void {
         const next = this.history.undo(this.store.serialize());
-        if (next) this.restoreSnapshot(next);
+        if (!next) return;
+        this.restoreSnapshot(next);
+        this.events.emit('drawing:history', { action: 'undo' });
     }
 
     redo(): void {
         const next = this.history.redo(this.store.serialize());
-        if (next) this.restoreSnapshot(next);
+        if (!next) return;
+        this.restoreSnapshot(next);
+        this.events.emit('drawing:history', { action: 'redo' });
     }
 
     canUndo(): boolean {
@@ -354,20 +549,73 @@ export class DrawingController {
         return this.store.serialize().drawings;
     }
 
+    /** The drawings' groups (copies). */
+    groups(): DrawingGroup[] {
+        return this.store.groups();
+    }
+
+    /** Replace the drawings' groups; `drawing:groups` fires when they changed. Groups are not
+     *  an undo step. */
+    setGroups(groups: readonly DrawingGroup[]): void {
+        if (this.store.setGroups(groups)) this.events.emit('drawing:groups', { groups: this.store.groups() });
+    }
+
+    // ── what a drawing gives back ──
+    /** The drawing's price at `time`, or null where it has none (or the type reports none). */
+    valueAt(id: string, time: number): number | null {
+        if (!this.store.has(id)) return null;
+        // The renderer's instance holds what the drawing computed from the chart's bars.
+        return this.port?.drawingValueAt ? this.port.drawingValueAt(id, time) : (this.store.get(id)?.valueAt(time) ?? null);
+    }
+
+    /** The values the drawing reports. */
+    readout(id: string): DrawingReadoutRow[] {
+        if (!this.store.has(id)) return [];
+        return this.port?.drawingReadout ? this.port.drawingReadout(id) : (this.store.get(id)?.readout() ?? []);
+    }
+
+    /** The drawing under a plot pixel, and the part of it there. */
+    at(x: number, y: number): { id: string; part: string | null } | null {
+        return this.port?.drawingAt?.(x, y) ?? null;
+    }
+
+    /** The drawing the pointer is over right now, and the part of it there. */
+    hovered(): { id: string; part: string | null } | null {
+        return this.port?.hoveredDrawing?.() ?? null;
+    }
+
+    /** Add a source of magnet targets (an indicator's values, round prices, another drawing's
+     *  points). Returns the function that removes it. */
+    addSnapSource(source: DrawingSnapSource): Unsubscribe {
+        this.snapSources.add(source);
+        this.port?.setSnapSources?.([...this.snapSources]);
+        return () => {
+            if (this.snapSources.delete(source)) this.port?.setSnapSources?.([...this.snapSources]);
+        };
+    }
+
     // ── persistence (works regardless of renderer support) ──
     toJSON(): DrawingsDocument {
         return this.store.serialize();
     }
 
     fromJSON(doc: unknown): void {
+        this.replace(doc, 'load');
+    }
+
+    /** Put `doc` in place of every drawing and say so: nothing else tells a list, a count
+     *  or a store of drawings that the set under it changed. */
+    private replace(doc: unknown, cause: 'load' | 'symbol'): void {
         this.history.clear(); // a new document is a context switch — don't undo into the old one
         this.selectedIds = [];
         this.store.load(doc); // load() emits change → sync() when enabled
+        this.events.emit('drawing:replaced', { cause });
     }
 
     destroy(): void {
         for (const u of this.subs) u();
         this.subs.length = 0;
+        this.typesDirty = false; // a registry follow-up still queued finds nothing to do
     }
 
     // ── internals ──
@@ -396,7 +644,8 @@ export class DrawingController {
 
     /** Restore a history snapshot, reconciling selection against what survived. */
     private restoreSnapshot(doc: DrawingsDocument): void {
-        this.store.load(doc); // fires onChange → sync() + autoscale
+        // Groups are not undo steps: the current ones stay, over the drawings the step leaves.
+        this.store.load({ ...doc, groups: this.store.groups() }); // fires onChange → sync() + autoscale
         this.selectedIds = this.selectedIds.filter((id) => this.store.has(id));
         this.announceSelection();
     }
@@ -441,10 +690,30 @@ export class DrawingController {
         return ids.map((id) => this.store.get(id)).filter((d): d is Drawing => d != null);
     }
 
-    /** Remember a drawing's style as the "last used" for its type (seeds the next one). */
-    private captureStyle(id: string): void {
+    /** `store.update` that remembers the drawing's settings only when the patch changed them:
+     *  moving an older drawing must not hand its look back to the tool. */
+    private updateDrawing(id: string, patch: Partial<SerializedDrawing>): boolean {
+        const cur = this.store.get(id);
+        const before = cur ? captureToolDefaults(cur) : undefined;
+        if (!this.store.update(id, patch)) return false;
+        const after = this.store.get(id);
+        if (after && !sameToolDefaults(before, captureToolDefaults(after))) this.captureDefaults(id);
+        return true;
+    }
+
+    /** Remember a drawing's settings as its tool's defaults (they seed the next one), and
+     *  announce a real change so a host can save it. */
+    private captureDefaults(id: string): void {
         const d = this.store.get(id);
-        if (d) this.lastStyle.set(d.type, { ...d.style });
+        if (!d) return;
+        // A drawing still on its factory look sets nothing: factory settings are never frozen
+        // into the remembered set, so a later change to them still reaches the user.
+        const captured = captureToolDefaults(d);
+        const next = sameToolDefaults(captured, factoryDefaults(d)) ? undefined : captured;
+        if (sameToolDefaults(this.defaults.get(d.type), next)) return;
+        if (next) this.defaults.set(d.type, next);
+        else this.defaults.delete(d.type);
+        this.events.emit('drawing:defaults', { type: d.type });
     }
 
     private sync(): void {
@@ -464,14 +733,13 @@ export class DrawingController {
                 break;
             case 'create': {
                 const before = this.store.serialize();
-                const last = this.lastStyle.get(i.doc.type); // a freshly drawn shape inherits the last-used style
-                const style = last ? { ...i.doc.style, ...last } : i.doc.style;
-                const d = deserializeDrawing({ ...i.doc, id: this.store.nextId(), style });
+                const d = deserializeDrawing({ ...i.doc, id: this.store.nextId() });
                 if (!d) return;
+                applyToolDefaults(d, this.defaults.get(d.type)); // a freshly drawn shape starts from its tool's remembered settings
                 if (!d.zIndex) d.zIndex = this.startZ(d.type, d.paneId) ?? 0; // a freshly placed drawing starts under the price (or over the stack when it covers the series)
                 this.history.record(before);
                 this.store.add(d);
-                this.captureStyle(d.id);
+                this.captureDefaults(d.id);
                 this.events.emit('drawing:created', { id: d.id });
                 // No auto-select: selection (= the drawing being edited) is driven by the
                 // settings popup. A freshly drawn shape shows handles via hover instead.
@@ -479,9 +747,8 @@ export class DrawingController {
             }
             case 'edit': {
                 const before = this.store.serialize();
-                if (this.store.update(i.doc.id, i.doc)) {
+                if (this.updateDrawing(i.doc.id, i.doc)) {
                     this.history.record(before);
-                    this.captureStyle(i.doc.id);
                     this.events.emit('drawing:edited', { id: i.doc.id });
                 }
                 break;
@@ -489,7 +756,7 @@ export class DrawingController {
             case 'edit-many': {
                 this.history.begin(this.store.serialize());
                 for (const doc of i.docs) {
-                    if (this.store.update(doc.id, doc)) {
+                    if (this.updateDrawing(doc.id, doc)) {
                         this.history.markDirty();
                         this.events.emit('drawing:edited', { id: doc.id });
                     }
@@ -512,6 +779,12 @@ export class DrawingController {
                 break;
             case 'favorite':
                 this.setFavorite(i.type, i.on);
+                break;
+            case 'template-save':
+                this.saveToolTemplate(i.type, i.name, i.settings);
+                break;
+            case 'template-remove':
+                this.removeToolTemplate(i.type, i.name);
                 break;
             case 'snap-mode':
                 // In-chart magnet click (already applied renderer-side) — mirror + announce.
@@ -537,7 +810,13 @@ export class DrawingController {
             case 'tool-finished':
                 // Most tools are one-shot (revert to the pointer once placed); brush-family tools
                 // always stay armed, and stay-in-drawing-mode keeps every tool armed.
-                if (!this.stayInDrawingMode && i.type !== 'freehand' && i.type !== 'highlighter') this.setTool(null);
+                if (!this.stayInDrawingMode && !getDrawingType(i.type)?.staysArmed) this.setTool(null);
+                break;
+            case 'hover':
+                this.events.emit('drawing:hover', { id: i.id, part: i.part });
+                break;
+            case 'click':
+                this.events.emit('drawing:click', { id: i.id, part: i.part, time: i.time, price: i.price });
                 break;
             case 'undo':
                 this.undo();
